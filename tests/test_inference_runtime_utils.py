@@ -351,6 +351,7 @@ RUNTIME_KEY_ALTERNATIVES = {
     "codec_deterministic_decode": False,
     "compile_model": True,
     "compile_dynamic": True,
+    "split_rare_tokens": False,
 }
 
 
@@ -419,7 +420,7 @@ class TestSamplingRequest:
         assert req.max_ref_seconds is None
         assert req.ref_normalize_db == pytest.approx(-16.0)
         assert req.ref_ensure_max is True
-        assert req.num_steps == 40
+        assert req.num_steps is None
         assert req.cfg_scale_text == pytest.approx(3.0)
         assert req.cfg_scale_caption == pytest.approx(3.0)
         assert req.cfg_scale_speaker == pytest.approx(5.0)
