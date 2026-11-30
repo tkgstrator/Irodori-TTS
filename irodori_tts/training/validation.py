@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader as TorchDataLoader
 
 from irodori_tts.config import TrainConfig
 from irodori_tts.duration import set_duration_has_speaker_feature
+from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.rf import (
     rf_interpolate,
     rf_velocity_target,
@@ -20,28 +21,49 @@ from irodori_tts.rf import (
 )
 from irodori_tts.training.duration_metrics import (
     DURATION_CONDITION_GROUP_TOTAL_SIZE,
+    DURATION_LENGTH_BUCKET_TOTAL_SIZE,
     duration_condition_group_metrics,
     duration_condition_group_totals,
+    duration_length_bucket_metrics,
+    duration_length_bucket_totals,
 )
-from irodori_tts.training.losses import compute_rf_loss
+from irodori_tts.training.losses import (
+    compute_meanflow_distillation_loss,
+    compute_rf_loss,
+    set_meanflow_frozen_modules_eval,
+)
 
 
 def run_validation(  # noqa: C901, PLR0912, PLR0913, PLR0915
     *,
     model,
+    teacher: TextToLatentRFDiT | None = None,
     loader: TorchDataLoader,
     train_cfg: TrainConfig,
     device: torch.device,
     use_bf16: bool,
     distributed: bool,
 ) -> dict[str, float]:
+    if train_cfg.train_mode == "meanflow_distill":
+        if teacher is None:
+            raise RuntimeError("MeanFlow validation requires a teacher model.")
+        return run_meanflow_validation(
+            model=model,
+            teacher=teacher,
+            loader=loader,
+            train_cfg=train_cfg,
+            device=device,
+            use_bf16=use_bf16,
+            distributed=distributed,
+        )
     was_training = model.training
     model_cfg = model.module.cfg if isinstance(model, DDP) else model.cfg
     duration_only = train_cfg.train_mode == "duration_only"
     model.eval()
     try:
+        length_bucket_offset = 6 + DURATION_CONDITION_GROUP_TOTAL_SIZE
         totals = torch.zeros(
-            6 + DURATION_CONDITION_GROUP_TOTAL_SIZE,
+            length_bucket_offset + DURATION_LENGTH_BUCKET_TOTAL_SIZE,
             device=device,
             dtype=torch.float64,
         )
@@ -205,8 +227,11 @@ def run_validation(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     duration_loss = duration_loss_per_sample.mean()
                     pred_frames = torch.expm1(duration_pred.float()).clamp_min(0.0)
                     duration_mae_frames = (pred_frames - num_frames.float()).abs().mean()
+                    totals[length_bucket_offset:] += duration_length_bucket_totals(
+                        pred_frames=pred_frames, target_frames=num_frames
+                    )
                     if duration_only:
-                        totals[6:] += duration_condition_group_totals(
+                        totals[6:length_bucket_offset] += duration_condition_group_totals(
                             duration_loss_per_sample=duration_loss_per_sample,
                             pred_frames=pred_frames,
                             target_frames=num_frames.float(),
@@ -238,7 +263,97 @@ def run_validation(  # noqa: C901, PLR0912, PLR0913, PLR0915
             "num_samples": float(totals[5].item()),
         }
         if duration_only:
-            metrics.update(duration_condition_group_metrics(totals[6:]))
+            metrics.update(duration_condition_group_metrics(totals[6:length_bucket_offset]))
+        if model_cfg.use_duration_predictor:
+            metrics.update(duration_length_bucket_metrics(totals[length_bucket_offset:]))
     finally:
         model.train(was_training)
     return metrics
+
+
+def run_meanflow_validation(  # noqa: PLR0913
+    *,
+    model,
+    teacher: TextToLatentRFDiT,
+    loader: TorchDataLoader,
+    train_cfg: TrainConfig,
+    device: torch.device,
+    use_bf16: bool,
+    distributed: bool,
+) -> dict[str, float]:
+    was_training = model.training
+    raw_model = model.module if isinstance(model, DDP) else model
+    model.eval()
+    teacher.eval()
+    totals = torch.zeros(3, device=device, dtype=torch.float64)
+    with torch.no_grad():
+        for batch in loader:
+            text_ids = batch["text_ids"].to(device, non_blocking=True)
+            text_mask = batch["text_mask"].to(device, non_blocking=True)
+            x0 = batch["latent_patched"].to(device, non_blocking=True)
+            latent_mask = batch["latent_mask_patched"].to(device, non_blocking=True)
+            valid_mask = batch["latent_mask_valid_patched"].to(device, non_blocking=True)
+            batch_size = text_ids.shape[0]
+
+            caption_ids = None
+            caption_mask = None
+            caption_drop = None
+            if raw_model.cfg.use_caption_condition:
+                caption_ids = batch["caption_ids"].to(device, non_blocking=True)
+                caption_mask = batch["caption_mask"].to(device, non_blocking=True)
+                has_caption = batch["has_caption"].to(device, non_blocking=True)
+                sampled_drop = (
+                    torch.rand(batch_size, device=device) < train_cfg.caption_condition_dropout
+                )
+                caption_drop = ~(has_caption & ~sampled_drop)
+
+            ref_latent = None
+            ref_mask = None
+            speaker_drop = None
+            if raw_model.cfg.use_speaker_condition_resolved:
+                ref_latent = batch["ref_latent_patched"].to(device, non_blocking=True)
+                ref_mask = batch["ref_latent_mask_patched"].to(device, non_blocking=True)
+                has_speaker = batch["has_speaker"].to(device, non_blocking=True)
+                sampled_drop = (
+                    torch.rand(batch_size, device=device) < train_cfg.speaker_condition_dropout
+                )
+                speaker_drop = ~(has_speaker & ~sampled_drop)
+
+            text_drop = torch.rand(batch_size, device=device) < train_cfg.text_condition_dropout
+            loss = compute_meanflow_distillation_loss(
+                model=model,
+                teacher=teacher,
+                train_cfg=train_cfg,
+                x0=x0,
+                latent_mask=latent_mask,
+                valid_mask=valid_mask,
+                text_ids=text_ids,
+                text_mask=text_mask,
+                ref_latent=ref_latent,
+                ref_mask=ref_mask,
+                caption_ids=caption_ids,
+                caption_mask=caption_mask,
+                text_drop=text_drop,
+                speaker_drop=speaker_drop,
+                caption_drop=caption_drop,
+                use_bf16=use_bf16,
+            )
+            weight = float(batch_size)
+            totals[0] += loss.detach().double() * weight
+            totals[1] += batch["num_frames"].float().mean().double().to(device) * weight
+            totals[2] += weight
+
+    if distributed:
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+    denom = max(float(totals[2].item()), 1.0)
+    if was_training:
+        model.train()
+        set_meanflow_frozen_modules_eval(raw_model)
+    return {
+        "loss": float(totals[0].item() / denom),
+        "rf_loss": float(totals[0].item() / denom),
+        "duration_loss": 0.0,
+        "duration_mae_frames": 0.0,
+        "target_frames_mean": float(totals[1].item() / denom),
+        "num_samples": float(totals[2].item()),
+    }
