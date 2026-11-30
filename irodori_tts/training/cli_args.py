@@ -9,7 +9,7 @@ import torch
 from irodori_tts.lora import LORA_TARGET_PRESETS
 
 METRICS_BACKENDS = {"none", "atmos"}
-TRAIN_MODES = {"rf", "duration_only"}
+TRAIN_MODES = {"rf", "duration_only", "meanflow_distill"}
 
 
 def cli_provided(argv: list[str], flag: str) -> bool:
@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         "--train-mode",
         choices=sorted(TRAIN_MODES),
         default=None,
-        help="Training objective: rf runs DiT/RF training; duration_only trains only the duration predictor.",
+        help="Training objective: rf runs DiT/RF training; meanflow_distill distills an RF teacher; duration_only trains only the duration predictor.",
     )
     parser.add_argument(
         "--resume",
@@ -122,8 +122,17 @@ def build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         type=float,
         default=1e-5,
         help=(
-            "AdamW learning rate for a trainable pretrained text/caption backbone. "
+            "Learning rate for a trainable pretrained text/caption backbone. "
             "The main scheduler multiplier is applied to this LR as well."
+        ),
+    )
+    parser.add_argument(
+        "--pretrained-text-encoder-optimizer",
+        choices=["adamw", "muon"],
+        default="adamw",
+        help=(
+            "Optimizer for trainable pretrained text/caption backbone matrices. "
+            "Embedding, norm, and bias parameters remain on AdamW."
         ),
     )
     parser.add_argument("--weight-decay", type=float, default=0.01)
