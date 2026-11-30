@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import copy
+import os
 import random
 import sys
 import uuid as _uuid
@@ -86,18 +88,32 @@ from irodori_tts.training.distributed import (
 )
 from irodori_tts.training.duration_metrics import (
     DURATION_CONDITION_GROUP_TOTAL_SIZE,
+    DURATION_LENGTH_BUCKET_TOTAL_SIZE,
     duration_condition_group_log_suffix,
     duration_condition_group_metrics,
     duration_condition_group_prefixed_metrics,
     duration_condition_group_totals,
+    duration_length_bucket_metrics,
+    duration_length_bucket_prefixed_metrics,
+    duration_length_bucket_totals,
 )
-from irodori_tts.training.losses import compute_rf_loss
+from irodori_tts.training.losses import (
+    compute_meanflow_distillation_loss,
+    compute_rf_loss,
+    freeze_for_meanflow,
+    resolve_meanflow_teacher_device,
+    set_meanflow_frozen_modules_eval,
+)
 from irodori_tts.training.model_init import (
     _apply_base_initialization,
     _check_model_config_compatibility,
+    _exported_condition_checkpoint,
+    _load_embedded_text_encoder_config,
     _load_model_state_from_checkpoint,
     _normalize_checkpoint_path,
+    _resolve_bundled_tokenizer_source,
     _restore_resume_lora_config,
+    _validate_meanflow_resume_objective,
     build_caption_tokenizer,
     build_text_tokenizer,
     clear_non_caption_grads,
@@ -206,6 +222,11 @@ def _resolve_configs(  # noqa: C901, PLR0912, PLR0915
         train_cfg = replace(
             train_cfg,
             pretrained_text_encoder_learning_rate=(args.pretrained_text_encoder_learning_rate),
+        )
+    if cli_provided(raw_argv, "--pretrained-text-encoder-optimizer"):
+        train_cfg = replace(
+            train_cfg,
+            pretrained_text_encoder_optimizer=args.pretrained_text_encoder_optimizer,
         )
     if cli_provided(raw_argv, "--weight-decay"):
         train_cfg = replace(train_cfg, weight_decay=args.weight_decay)
@@ -407,6 +428,23 @@ def _resolve_configs(  # noqa: C901, PLR0912, PLR0915
             "pretrained_text_encoder_learning_rate must be > 0, got "
             f"{train_cfg.pretrained_text_encoder_learning_rate}."
         )
+    pretrained_text_encoder_optimizer = (
+        str(train_cfg.pretrained_text_encoder_optimizer).strip().lower()
+    )
+    if pretrained_text_encoder_optimizer not in {"adamw", "muon"}:
+        raise ValueError(
+            "pretrained_text_encoder_optimizer must be one of ['adamw', 'muon'], "
+            f"got {train_cfg.pretrained_text_encoder_optimizer!r}."
+        )
+    if (
+        pretrained_text_encoder_optimizer == "muon"
+        and str(train_cfg.optimizer).strip().lower() != "muon"
+    ):
+        raise ValueError("pretrained_text_encoder_optimizer='muon' requires optimizer='muon'.")
+    train_cfg = replace(
+        train_cfg,
+        pretrained_text_encoder_optimizer=pretrained_text_encoder_optimizer,
+    )
     if (
         model_cfg.use_pretrained_text_encoder
         and model_cfg.use_caption_condition
@@ -441,6 +479,65 @@ def _resolve_configs(  # noqa: C901, PLR0912, PLR0915
             f"train_mode must be one of {sorted(TRAIN_MODES)}, got {train_cfg.train_mode!r}"
         )
     train_cfg = replace(train_cfg, train_mode=str(train_cfg.train_mode).strip().lower())
+    flow_parameterization = str(model_cfg.flow_parameterization).strip().lower()
+    if flow_parameterization not in {"rf_velocity", "meanflow"}:
+        raise ValueError(
+            "model.flow_parameterization must be 'rf_velocity' or 'meanflow', "
+            f"got {model_cfg.flow_parameterization!r}"
+        )
+    if train_cfg.train_mode == "meanflow_distill":
+        if not train_cfg.teacher_checkpoint:
+            raise ValueError("train_mode='meanflow_distill' requires train.teacher_checkpoint.")
+        if args.resume is not None:
+            _validate_meanflow_resume_objective(
+                train_cfg,
+                resume_train_cfg=resume_train_cfg,
+                resume_model_cfg=resume_model_cfg,
+            )
+        if args.resume is None:
+            teacher_path = str(Path(train_cfg.teacher_checkpoint).expanduser())
+            if args.init_checkpoint is not None:
+                init_path = str(_normalize_checkpoint_path(args.init_checkpoint))
+                if init_path != str(_normalize_checkpoint_path(teacher_path)):
+                    raise ValueError(
+                        "MeanFlow student and teacher must initialize from the same RF checkpoint; "
+                        "omit --init-checkpoint or set it equal to train.teacher_checkpoint."
+                    )
+            args.init_checkpoint = teacher_path
+        model_cfg = replace(model_cfg, flow_parameterization="meanflow")
+        if train_config_uses_lora(train_cfg):
+            raise ValueError("meanflow_distill does not support LoRA training.")
+        if train_cfg.speaker_inversion_enabled:
+            raise ValueError("meanflow_distill does not support Speaker Inversion training.")
+        if train_cfg.caption_warmup or train_cfg.pretrained_projector_warmup_steps > 0:
+            raise ValueError("meanflow_distill does not train condition encoders or their warmups.")
+        if train_cfg.duration_backprop_to_condition:
+            raise ValueError("meanflow_distill freezes the duration and condition modules.")
+        if train_cfg.teacher_steps <= 0:
+            raise ValueError("meanflow_distill requires teacher_steps > 0.")
+        if not 0.0 <= train_cfg.meanflow_anchor_prob <= 1.0:
+            raise ValueError("meanflow_anchor_prob must be in [0, 1].")
+        if train_cfg.meanflow_time_logit_std <= 0:
+            raise ValueError("meanflow_time_logit_std must be positive.")
+        if train_cfg.meanflow_adaptive_weight_power < 0:
+            raise ValueError("meanflow_adaptive_weight_power must be non-negative.")
+        if train_cfg.meanflow_adaptive_weight_eps <= 0:
+            raise ValueError("meanflow_adaptive_weight_eps must be positive.")
+        if train_cfg.meanflow_cfg_min_t > train_cfg.meanflow_cfg_max_t:
+            raise ValueError("meanflow_cfg_min_t must be <= meanflow_cfg_max_t.")
+        if train_cfg.meanflow_teacher_chunk_size <= 0:
+            raise ValueError("meanflow_teacher_chunk_size must be positive.")
+        if not 1 <= train_cfg.meanflow_teacher_branch_batch_size <= 3:
+            raise ValueError("meanflow_teacher_branch_batch_size must be in [1, 3].")
+        if train_cfg.meanflow_teacher_device_offset < 0:
+            raise ValueError("meanflow_teacher_device_offset must be non-negative.")
+        if train_cfg.meanflow_compile_teacher and not hasattr(torch, "compile"):
+            raise RuntimeError("meanflow_compile_teacher requires torch.compile (PyTorch 2+).")
+    elif flow_parameterization != "rf_velocity":
+        raise ValueError(
+            "model.flow_parameterization='meanflow' is only valid with "
+            "train_mode='meanflow_distill'."
+        )
     if train_cfg.max_caption_len is not None and train_cfg.max_caption_len <= 0:
         raise ValueError(f"max_caption_len must be > 0, got {train_cfg.max_caption_len}")
     if train_cfg.gradient_accumulation_steps <= 0:
@@ -736,13 +833,14 @@ def _resolve_configs(  # noqa: C901, PLR0912, PLR0915
     )
 
 
-def _setup_metrics_and_tokenizers(  # noqa: C901, PLR0912, PLR0915
+def _setup_metrics_and_tokenizers(  # noqa: C901, PLR0912, PLR0913, PLR0915
     *,
     args,
     distributed,
     is_main_process,
     model_cfg,
     train_cfg,
+    resume_base_init,
 ) -> tuple:
     from irodori_tts.metrics import create_metrics_logger
 
@@ -788,57 +886,120 @@ def _setup_metrics_and_tokenizers(  # noqa: C901, PLR0912, PLR0915
     # bind them up front to keep the definite-assignment check simple.
     tokenizer = None
     caption_tokenizer = None
+    condition_asset_cfg = model_cfg
+    embedded_condition_config = None
+    condition_assets_are_local = False
+    condition_checkpoint = None
+    if train_cfg.train_mode == "meanflow_distill":
+        condition_checkpoint = _normalize_checkpoint_path(train_cfg.teacher_checkpoint)
+        embedded_condition_config = _load_embedded_text_encoder_config(condition_checkpoint)
+    else:
+        exported = _exported_condition_checkpoint(
+            init_checkpoint=args.init_checkpoint,
+            resume=None if train_config_uses_lora(train_cfg) else args.resume,
+            base_init=resume_base_init,
+        )
+        if exported is not None:
+            condition_checkpoint, embedded_condition_config = exported
+    if condition_checkpoint is not None:
+        bundled_tokenizer = _resolve_bundled_tokenizer_source(condition_checkpoint)
+        if bundled_tokenizer is not None:
+            condition_asset_cfg = replace(
+                model_cfg,
+                text_tokenizer_repo=str(bundled_tokenizer),
+                caption_tokenizer_repo=(
+                    str(bundled_tokenizer) if model_cfg.use_caption_condition else None
+                ),
+                text_encoder_revision=None,
+            )
+            condition_assets_are_local = True
+        if condition_assets_are_local and embedded_condition_config is None:
+            raise ValueError(
+                "Bundled tokenizer was found, but the MeanFlow teacher checkpoint has no "
+                "embedded text encoder config."
+            )
+
     if distributed:
         local_files_only = not is_main_process
         if is_main_process:
-            tokenizer = build_text_tokenizer(model_cfg, local_files_only=False)
-            text_hidden_size = validate_text_backbone_dim(model_cfg, local_files_only=False)
-            caption_tokenizer = None
-            caption_hidden_size = None
-            if model_cfg.use_caption_condition:
-                caption_tokenizer = build_caption_tokenizer(model_cfg, local_files_only=False)
-                caption_hidden_size = validate_caption_backbone_dim(
-                    model_cfg,
-                    local_files_only=False,
-                )
-        dist.barrier()
-        if not is_main_process:
-            tokenizer = build_text_tokenizer(model_cfg, local_files_only=local_files_only)
+            tokenizer = build_text_tokenizer(
+                condition_asset_cfg,
+                local_files_only=condition_assets_are_local,
+            )
             text_hidden_size = validate_text_backbone_dim(
-                model_cfg,
-                local_files_only=local_files_only,
+                condition_asset_cfg,
+                local_files_only=condition_assets_are_local,
+                config_dict=embedded_condition_config,
             )
             caption_tokenizer = None
             caption_hidden_size = None
             if model_cfg.use_caption_condition:
                 caption_tokenizer = build_caption_tokenizer(
-                    model_cfg,
-                    local_files_only=local_files_only,
+                    condition_asset_cfg,
+                    local_files_only=condition_assets_are_local,
                 )
                 caption_hidden_size = validate_caption_backbone_dim(
-                    model_cfg,
-                    local_files_only=local_files_only,
+                    condition_asset_cfg,
+                    local_files_only=condition_assets_are_local,
+                    config_dict=embedded_condition_config,
+                )
+        dist.barrier()
+        if not is_main_process:
+            tokenizer = build_text_tokenizer(
+                condition_asset_cfg,
+                local_files_only=(local_files_only or condition_assets_are_local),
+            )
+            text_hidden_size = validate_text_backbone_dim(
+                condition_asset_cfg,
+                local_files_only=(local_files_only or condition_assets_are_local),
+                config_dict=embedded_condition_config,
+            )
+            caption_tokenizer = None
+            caption_hidden_size = None
+            if model_cfg.use_caption_condition:
+                caption_tokenizer = build_caption_tokenizer(
+                    condition_asset_cfg,
+                    local_files_only=(local_files_only or condition_assets_are_local),
+                )
+                caption_hidden_size = validate_caption_backbone_dim(
+                    condition_asset_cfg,
+                    local_files_only=(local_files_only or condition_assets_are_local),
+                    config_dict=embedded_condition_config,
                 )
         dist.barrier()
     else:
-        tokenizer = build_text_tokenizer(model_cfg, local_files_only=False)
-        text_hidden_size = validate_text_backbone_dim(model_cfg, local_files_only=False)
+        tokenizer = build_text_tokenizer(
+            condition_asset_cfg,
+            local_files_only=condition_assets_are_local,
+        )
+        text_hidden_size = validate_text_backbone_dim(
+            condition_asset_cfg,
+            local_files_only=condition_assets_are_local,
+            config_dict=embedded_condition_config,
+        )
         caption_tokenizer = None
         caption_hidden_size = None
         if model_cfg.use_caption_condition:
-            caption_tokenizer = build_caption_tokenizer(model_cfg, local_files_only=False)
+            caption_tokenizer = build_caption_tokenizer(
+                condition_asset_cfg,
+                local_files_only=condition_assets_are_local,
+            )
             caption_hidden_size = validate_caption_backbone_dim(
-                model_cfg,
-                local_files_only=False,
+                condition_asset_cfg,
+                local_files_only=condition_assets_are_local,
+                config_dict=embedded_condition_config,
             )
     if is_main_process:
         print(
-            f"Text tokenizer={model_cfg.text_tokenizer_repo} vocab={tokenizer.vocab_size} add_bos={model_cfg.text_add_bos} padding_side=right "
+            f"Text tokenizer={condition_asset_cfg.text_tokenizer_repo} "
+            f"vocab={tokenizer.vocab_size} add_bos={model_cfg.text_add_bos} padding_side=right "
             f"(pretrained hidden_size={text_hidden_size})."
         )
         if model_cfg.use_caption_condition and caption_tokenizer is not None:
             print(
-                f"Caption tokenizer={model_cfg.caption_tokenizer_repo_resolved} vocab={caption_tokenizer.vocab_size} add_bos={model_cfg.caption_add_bos_resolved} padding_side=right "
+                f"Caption tokenizer={condition_asset_cfg.caption_tokenizer_repo_resolved} "
+                f"vocab={caption_tokenizer.vocab_size} "
+                f"add_bos={model_cfg.caption_add_bos_resolved} padding_side=right "
                 f"(pretrained hidden_size={caption_hidden_size})."
             )
     return (
@@ -948,6 +1109,7 @@ def _build_data(  # noqa: C901, PLR0912, PLR0913, PLR0915
         fixed_target_full_mask=train_cfg.fixed_target_full_mask,
         latent_length_bucket_size=train_cfg.latent_length_bucket_size,
         max_text_len=train_cfg.max_text_len,
+        dynamic_condition_padding=train_cfg.dynamic_condition_padding,
         max_caption_len=(
             train_cfg.max_text_len
             if train_cfg.max_caption_len is None
@@ -1261,11 +1423,25 @@ def _build_model(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     load_pretrained_backbone_weights = False
                     pretrained_backbone_config = init_text_encoder_config
 
+    meanflow_mode = train_cfg.train_mode == "meanflow_distill"
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
+    meanflow_teacher_device = resolve_meanflow_teacher_device(
+        student_device=device,
+        local_rank=local_rank,
+        local_world_size=local_world_size,
+        device_offset=(train_cfg.meanflow_teacher_device_offset if meanflow_mode else 0),
+    )
+    construction_model_cfg = (
+        replace(model_cfg, flow_parameterization="rf_velocity")
+        if meanflow_mode and args.resume is None
+        else model_cfg
+    )
     raw_model: torch.nn.Module = TextToLatentRFDiT(
-        model_cfg,
+        construction_model_cfg,
         pretrained_backbone_config=pretrained_backbone_config,
         load_pretrained_backbone_weights=load_pretrained_backbone_weights,
     ).to(device)
+    meanflow_teacher: TextToLatentRFDiT | None = None
     lora_wrapped = False
     base_init: dict | None = None
     if args.resume is not None and train_config_uses_lora(train_cfg):
@@ -1311,6 +1487,63 @@ def _build_model(  # noqa: C901, PLR0912, PLR0913, PLR0915
             raw_model = apply_lora(raw_model, train_cfg)
             lora_wrapped = True
 
+    if meanflow_mode:
+        if args.resume is None:
+            if meanflow_teacher_device == device:
+                meanflow_teacher = copy.deepcopy(raw_model)
+            else:
+                if preloaded_init_checkpoint is None:
+                    raise RuntimeError(
+                        "MeanFlow teacher checkpoint was not preloaded for separate-GPU setup."
+                    )
+                teacher_state = preloaded_init_checkpoint.model_state
+                meanflow_teacher = TextToLatentRFDiT(
+                    construction_model_cfg,
+                    pretrained_backbone_config=pretrained_backbone_config,
+                    load_pretrained_backbone_weights=False,
+                ).to(meanflow_teacher_device)
+                meanflow_teacher.load_state_dict(teacher_state, strict=True)
+            raw_model.enable_meanflow_parameterization()
+            raw_model.cfg = model_cfg
+        else:
+            teacher_path = _normalize_checkpoint_path(train_cfg.teacher_checkpoint)
+            teacher_checkpoint = _load_model_state_from_checkpoint(teacher_path)
+            teacher_state = teacher_checkpoint.model_state
+            teacher_cfg_dict = teacher_checkpoint.model_config
+            teacher_text_config = teacher_checkpoint.text_encoder_config
+            teacher_cfg = replace(model_cfg, flow_parameterization="rf_velocity")
+            if teacher_cfg_dict is not None:
+                teacher_cfg = merge_dataclass_overrides(
+                    ModelConfig(), teacher_cfg_dict, section="teacher model_config"
+                )
+            if str(teacher_cfg.flow_parameterization).strip().lower() != "rf_velocity":
+                raise ValueError("train.teacher_checkpoint must be an RF velocity checkpoint.")
+            _check_model_config_compatibility(
+                teacher_path,
+                teacher_cfg_dict,
+                replace(model_cfg, flow_parameterization="rf_velocity"),
+                require_caption_match=True,
+            )
+            meanflow_teacher = TextToLatentRFDiT(
+                teacher_cfg,
+                pretrained_backbone_config=teacher_text_config,
+                load_pretrained_backbone_weights=not teacher_cfg.use_pretrained_text_encoder,
+            ).to(meanflow_teacher_device)
+            meanflow_teacher.load_state_dict(teacher_state, strict=True)
+        for parameter in meanflow_teacher.parameters():
+            parameter.requires_grad_(False)
+        meanflow_teacher.float().eval()
+        if train_cfg.meanflow_compile_teacher:
+            object.__setattr__(
+                meanflow_teacher,
+                "_meanflow_compiled_forward",
+                torch.compile(
+                    meanflow_teacher.forward_with_encoded_conditions,
+                    dynamic=True,
+                    fullgraph=False,
+                ),
+            )
+
     if train_config_uses_lora(train_cfg) and is_main_process:
         trainable_params, total_params = count_parameters(raw_model)
         print(
@@ -1344,6 +1577,22 @@ def _build_model(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 "Speaker Inversion parameters initialized: "
                 f"embedding={tuple(speaker_inversion.embedding.shape)}."
             )
+    if meanflow_mode:
+        trainable_dit_params, frozen_params = freeze_for_meanflow(raw_model)
+        if trainable_dit_params == 0:
+            raise RuntimeError("No student DiT parameters were found for MeanFlow training.")
+        set_meanflow_frozen_modules_eval(raw_model)
+        if is_main_process:
+            print(
+                "MeanFlow distillation enabled: "
+                f"trainable_dit={trainable_dit_params:,} frozen={frozen_params:,} "
+                f"teacher_steps={train_cfg.teacher_steps} "
+                f"teacher_device={meanflow_teacher_device} "
+                f"teacher_chunk={train_cfg.meanflow_teacher_chunk_size} "
+                f"branch_batch={train_cfg.meanflow_teacher_branch_batch_size} "
+                f"fuse_base_branch={train_cfg.meanflow_teacher_fuse_base_branch} "
+                f"compile_teacher={train_cfg.meanflow_compile_teacher}."
+            )
     if train_cfg.train_mode == "duration_only":
         trainable_duration_params, frozen_params = freeze_for_duration_only(raw_model)
         if trainable_duration_params == 0:
@@ -1364,13 +1613,28 @@ def _build_model(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 "Speaker Inversion freeze applied: "
                 f"trainable={trainable_speaker_params:,} frozen={frozen_params:,}."
             )
+    if train_cfg.gradient_checkpointing_store_every < 0:
+        raise ValueError(
+            "gradient_checkpointing_store_every must be >= 0, "
+            f"got {train_cfg.gradient_checkpointing_store_every}"
+        )
     if train_cfg.gradient_checkpointing:
-        raw_model.set_gradient_checkpointing(True)
+        raw_model.set_gradient_checkpointing(
+            True, store_every=train_cfg.gradient_checkpointing_store_every
+        )
         if is_main_process:
             scope = "diffusion blocks"
             if model_cfg.use_pretrained_text_encoder:
                 scope += " and the pretrained text encoder (when supported)"
-            print(f"Gradient checkpointing enabled on {scope}.")
+            store_every = train_cfg.gradient_checkpointing_store_every
+            store_note = (
+                ""
+                if store_every == 0
+                else f" (activations kept for 1 of every {store_every} blocks)"
+            )
+            print(f"Gradient checkpointing enabled on {scope}{store_note}.")
+        if meanflow_mode and raw_model.pretrained_text_backbone is not None:
+            raw_model.pretrained_text_backbone.set_gradient_checkpointing(False)
     train_model = raw_model
     if train_cfg.compile_model:
         if not hasattr(torch, "compile"):
@@ -1427,7 +1691,11 @@ def _build_model(  # noqa: C901, PLR0912, PLR0913, PLR0915
         )
         pretrained_lr = current_pretrained_text_encoder_lr(optimizer)
         if pretrained_lr is not None:
-            print(f"Pretrained text encoder optimizer=adamw lr={pretrained_lr:.3e}.")
+            print(
+                "Pretrained text encoder "
+                f"optimizer={train_cfg.pretrained_text_encoder_optimizer} "
+                f"lr={pretrained_lr:.3e}."
+            )
         if train_cfg.gradient_accumulation_steps > 1:
             print(
                 f"Gradient accumulation enabled: steps={train_cfg.gradient_accumulation_steps} (effective global batch={train_cfg.batch_size * world_size * train_cfg.gradient_accumulation_steps})."
@@ -1495,6 +1763,7 @@ def _build_model(  # noqa: C901, PLR0912, PLR0913, PLR0915
         base_init,
         ckpt,
         dataloader_state,
+        meanflow_teacher,
         model,
         optimizer,
         progress,
@@ -1512,6 +1781,7 @@ def _build_model(  # noqa: C901, PLR0912, PLR0913, PLR0915
 def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
     *,
     _maybe_emit_samples,
+    meanflow_teacher,
     args,
     base_init,
     best_val_checkpoints,
@@ -1552,6 +1822,7 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
     metrics_logger,
     world_size,
 ) -> None:
+    meanflow_mode = train_cfg.train_mode == "meanflow_distill"
     accum_steps = int(train_cfg.gradient_accumulation_steps)
     global_batch_size = train_cfg.batch_size * world_size * accum_steps
     duration_only = train_cfg.train_mode == "duration_only"
@@ -1615,6 +1886,11 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
 
     try:
         model.train()
+        if meanflow_mode:
+            set_meanflow_frozen_modules_eval(raw_model)
+            if meanflow_teacher is None:
+                raise RuntimeError("MeanFlow teacher was not initialized.")
+            meanflow_teacher.eval()
         if scheduler is not None and step == 0:
             # Ensure the very first optimizer step uses warmup-scaled LR.
             scheduler.step()
@@ -1626,6 +1902,11 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
         accum_duration_mae_frames = torch.zeros((), device=device, dtype=torch.float32)
         accum_duration_group_totals = torch.zeros(
             DURATION_CONDITION_GROUP_TOTAL_SIZE,
+            device=device,
+            dtype=torch.float64,
+        )
+        accum_duration_length_totals = torch.zeros(
+            DURATION_LENGTH_BUCKET_TOTAL_SIZE,
             device=device,
             dtype=torch.float64,
         )
@@ -1684,7 +1965,10 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     x0 = batch["latent_patched"].to(device, non_blocking=True)
                     x_mask = batch["latent_mask_patched"].to(device, non_blocking=True)
                     x_mask_valid = batch["latent_mask_valid_patched"].to(device, non_blocking=True)
-                    if train_cfg.timestep_stratified:
+                    if meanflow_mode:
+                        t = None
+                        v_target = None
+                    elif train_cfg.timestep_stratified:
                         t = sample_stratified_logit_normal_t(
                             batch_size=bsz,
                             device=device,
@@ -1702,12 +1986,17 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                             t_min=train_cfg.timestep_min,
                             t_max=train_cfg.timestep_max,
                         )
-                    noise = torch.randn_like(x0)
-                    x_t = rf_interpolate(x0, noise, t)
-                    v_target = rf_velocity_target(x0, noise)
+                    if not meanflow_mode:
+                        noise = torch.randn_like(x0)
+                        x_t = rf_interpolate(x0, noise, t)
+                        v_target = rf_velocity_target(x0, noise)
 
                 text_cond_drop = torch.rand(bsz, device=device) < train_cfg.text_condition_dropout
-                if text_cond_drop.any() and not raw_model.cfg.use_duration_predictor:
+                if (
+                    text_cond_drop.any()
+                    and not raw_model.cfg.use_duration_predictor
+                    and not meanflow_mode
+                ):
                     text_mask = text_mask.clone()
                     text_mask[text_cond_drop] = False
                 caption_cond_drop = None
@@ -1723,11 +2012,12 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     )
                     use_caption = has_caption & (~caption_cond_drop)
                     caption_drop_for_model = ~use_caption
-                    duration_caption_drop = (
-                        torch.rand(bsz, device=device) < train_cfg.duration_caption_dropout
-                    )
-                    duration_has_caption = has_caption & (~duration_caption_drop)
-                    if not raw_model.cfg.use_duration_predictor:
+                    if not meanflow_mode:
+                        duration_caption_drop = (
+                            torch.rand(bsz, device=device) < train_cfg.duration_caption_dropout
+                        )
+                        duration_has_caption = has_caption & (~duration_caption_drop)
+                    if not raw_model.cfg.use_duration_predictor and not meanflow_mode:
                         caption_mask = caption_mask & use_caption[:, None]
 
                 speaker_drop_for_model = None
@@ -1744,20 +2034,22 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     else:
                         use_speaker = has_speaker & (~speaker_cond_drop)
                         speaker_drop_for_model = ~use_speaker
-                    duration_speaker_drop = (
-                        torch.rand(bsz, device=device) < train_cfg.duration_speaker_dropout
-                    )
-                    if train_cfg.speaker_inversion_enabled:
-                        duration_has_speaker = ~duration_speaker_drop
-                    else:
-                        duration_has_speaker = has_speaker & (~duration_speaker_drop)
-                    duration_features = set_duration_has_speaker_feature(
-                        duration_features,
-                        duration_has_speaker,
-                    )
+                    if not meanflow_mode:
+                        duration_speaker_drop = (
+                            torch.rand(bsz, device=device) < train_cfg.duration_speaker_dropout
+                        )
+                        if train_cfg.speaker_inversion_enabled:
+                            duration_has_speaker = ~duration_speaker_drop
+                        else:
+                            duration_has_speaker = has_speaker & (~duration_speaker_drop)
+                        duration_features = set_duration_has_speaker_feature(
+                            duration_features,
+                            duration_has_speaker,
+                        )
                     if (
                         not raw_model.cfg.use_duration_predictor
                         and not train_cfg.speaker_inversion_enabled
+                        and not meanflow_mode
                     ):
                         ref_mask = ref_mask & use_speaker[:, None]
                         ref_latent = ref_latent * use_speaker[:, None, None].to(ref_latent.dtype)
@@ -1765,12 +2057,41 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 should_step = (accum_micro_steps % accum_steps) == 0
                 sync_context = model.no_sync() if distributed and not should_step else nullcontext()
                 with sync_context:
+                    meanflow_loss = None
                     with (
                         torch.autocast(device_type="cuda", dtype=torch.bfloat16)
                         if use_bf16
                         else nullcontext()
                     ):
-                        if duration_only:
+                        if meanflow_mode:
+                            if (
+                                meanflow_teacher is None
+                                or x0 is None
+                                or x_mask is None
+                                or x_mask_valid is None
+                            ):
+                                raise RuntimeError("MeanFlow training tensors are missing.")
+                            meanflow_loss = compute_meanflow_distillation_loss(
+                                model=model,
+                                teacher=meanflow_teacher,
+                                train_cfg=train_cfg,
+                                x0=x0,
+                                latent_mask=x_mask,
+                                valid_mask=x_mask_valid,
+                                text_ids=text_ids,
+                                text_mask=text_mask,
+                                ref_latent=ref_latent,
+                                ref_mask=ref_mask,
+                                caption_ids=caption_ids,
+                                caption_mask=caption_mask,
+                                text_drop=text_cond_drop,
+                                speaker_drop=speaker_drop_for_model,
+                                caption_drop=caption_drop_for_model,
+                                use_bf16=use_bf16,
+                            )
+                            v_pred = None
+                            duration_pred = None
+                        elif duration_only:
                             duration_pred = model(
                                 x_t=None,
                                 t=None,
@@ -1828,7 +2149,11 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                             duration_pred = None
 
                     rf_loss = torch.zeros((), device=device, dtype=torch.float32)
-                    if not duration_only:
+                    if meanflow_mode:
+                        if meanflow_loss is None:
+                            raise RuntimeError("MeanFlow loss is missing.")
+                        rf_loss = meanflow_loss
+                    elif not duration_only:
                         if (
                             v_pred is None
                             or v_target is None
@@ -1851,7 +2176,12 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         device=device,
                         dtype=torch.float64,
                     )
-                    if raw_model.cfg.use_duration_predictor:
+                    duration_length_totals = torch.zeros(
+                        DURATION_LENGTH_BUCKET_TOTAL_SIZE,
+                        device=device,
+                        dtype=torch.float64,
+                    )
+                    if raw_model.cfg.use_duration_predictor and not meanflow_mode:
                         if duration_pred is None:
                             raise RuntimeError(
                                 "Duration predictor is enabled but duration_pred is missing."
@@ -1866,6 +2196,10 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         duration_loss = duration_loss_per_sample.mean()
                         pred_frames = torch.expm1(duration_pred.float()).clamp_min(0.0)
                         duration_mae_frames = (pred_frames - num_frames.float()).abs().mean()
+                        duration_length_totals = duration_length_bucket_totals(
+                            pred_frames=pred_frames,
+                            target_frames=num_frames,
+                        )
                         if duration_only:
                             duration_group_totals = duration_condition_group_totals(
                                 duration_loss_per_sample=duration_loss_per_sample,
@@ -1889,6 +2223,7 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 accum_duration_loss += duration_loss.detach()
                 accum_duration_mae_frames += duration_mae_frames.detach()
                 accum_duration_group_totals += duration_group_totals
+                accum_duration_length_totals += duration_length_totals
                 if not should_step:
                     continue
 
@@ -1897,11 +2232,13 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 step_duration_loss = accum_duration_loss / float(accum_steps)
                 step_duration_mae_frames = accum_duration_mae_frames / float(accum_steps)
                 step_duration_group_totals = accum_duration_group_totals.clone()
+                step_duration_length_totals = accum_duration_length_totals.clone()
                 accum_loss.zero_()
                 accum_rf_loss.zero_()
                 accum_duration_loss.zero_()
                 accum_duration_mae_frames.zero_()
                 accum_duration_group_totals.zero_()
+                accum_duration_length_totals.zero_()
 
                 torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip_norm)
                 optimizer.step()
@@ -1935,6 +2272,15 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         step_duration_mae_frames, world_size, distributed
                     ).item()
                     duration_group_metrics: dict[str, float] = {}
+                    duration_length_metrics: dict[str, float] = {}
+                    if raw_model.cfg.use_duration_predictor and not meanflow_mode:
+                        duration_length_totals = reduce_sum(
+                            step_duration_length_totals,
+                            distributed,
+                        )
+                        duration_length_metrics = duration_length_bucket_metrics(
+                            duration_length_totals
+                        )
                     if duration_only:
                         duration_group_totals = reduce_sum(
                             step_duration_group_totals,
@@ -1952,9 +2298,12 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     }
                     if pretrained_lr_value is not None:
                         progress_metrics["text_lr"] = pretrained_lr_value
-                    if raw_model.cfg.use_duration_predictor:
+                    if raw_model.cfg.use_duration_predictor and not meanflow_mode:
                         progress_metrics["dur"] = duration_loss_value
                         progress_metrics["dur_mae"] = duration_mae_frames_value
+                        progress_metrics["dur_bias"] = duration_length_metrics[
+                            "duration_bias_frames"
+                        ]
                         if duration_only:
                             progress_metrics["dur_sp"] = duration_group_metrics[
                                 "duration_loss_speaker"
@@ -1977,11 +2326,12 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         global_batch_size=global_batch_size,
                     )
                     if is_main_process:
-                        if raw_model.cfg.use_duration_predictor:
+                        if raw_model.cfg.use_duration_predictor and not meanflow_mode:
                             message = (
                                 f"step={step} loss={loss_value:.6f} rf={rf_loss_value:.6f} "
                                 f"dur={duration_loss_value:.6f} "
-                                f"dur_mae={duration_mae_frames_value:.2f}"
+                                f"dur_mae={duration_mae_frames_value:.2f} "
+                                f"dur_bias={duration_length_metrics['duration_bias_frames']:.2f}"
                             )
                             if duration_only:
                                 group_suffix = duration_condition_group_log_suffix(
@@ -2002,9 +2352,14 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         }
                         if pretrained_lr_value is not None:
                             metrics["train/pretrained_text_encoder_lr"] = pretrained_lr_value
-                        if raw_model.cfg.use_duration_predictor:
+                        if raw_model.cfg.use_duration_predictor and not meanflow_mode:
                             metrics["train/duration_loss"] = duration_loss_value
                             metrics["train/duration_mae_frames"] = duration_mae_frames_value
+                            metrics.update(
+                                duration_length_bucket_prefixed_metrics(
+                                    "train", duration_length_metrics
+                                )
+                            )
                             if duration_only:
                                 metrics.update(
                                     duration_condition_group_prefixed_metrics(
@@ -2063,6 +2418,7 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 ):
                     valid_metrics = run_validation(
                         model=model,
+                        teacher=meanflow_teacher,
                         loader=valid_loader,
                         train_cfg=train_cfg,
                         device=device,
@@ -2083,15 +2439,17 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                             epoch_step=epoch_step,
                         )
                     if is_main_process:
-                        if raw_model.cfg.use_duration_predictor:
+                        if raw_model.cfg.use_duration_predictor and not meanflow_mode:
                             message = (
-                                "valid step={} loss={:.6f} rf={:.6f} dur={:.6f} dur_mae={:.2f}"
+                                "valid step={} loss={:.6f} rf={:.6f} dur={:.6f} "
+                                "dur_mae={:.2f} dur_bias={:.2f}"
                             ).format(
                                 step,
                                 valid_metrics["loss"],
                                 valid_metrics["rf_loss"],
                                 valid_metrics["duration_loss"],
                                 valid_metrics["duration_mae_frames"],
+                                valid_metrics["duration_bias_frames"],
                             )
                             if duration_only:
                                 group_suffix = duration_condition_group_log_suffix(valid_metrics)
@@ -2116,11 +2474,14 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                             "valid/loss": valid_metrics["loss"],
                             "valid/rf_loss": valid_metrics["rf_loss"],
                         }
-                        if raw_model.cfg.use_duration_predictor:
+                        if raw_model.cfg.use_duration_predictor and not meanflow_mode:
                             metrics["valid/duration_loss"] = valid_metrics["duration_loss"]
                             metrics["valid/duration_mae_frames"] = valid_metrics[
                                 "duration_mae_frames"
                             ]
+                            metrics.update(
+                                duration_length_bucket_prefixed_metrics("valid", valid_metrics)
+                            )
                             if duration_only:
                                 metrics.update(
                                     duration_condition_group_prefixed_metrics(
@@ -2204,6 +2565,7 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
         ):
             valid_metrics = run_validation(
                 model=model,
+                teacher=meanflow_teacher,
                 loader=valid_loader,
                 train_cfg=train_cfg,
                 device=device,
@@ -2224,15 +2586,17 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     epoch_step=last_epoch_step,
                 )
             if is_main_process:
-                if raw_model.cfg.use_duration_predictor:
+                if raw_model.cfg.use_duration_predictor and not meanflow_mode:
                     message = (
-                        "valid final step={} loss={:.6f} rf={:.6f} dur={:.6f} dur_mae={:.2f}"
+                        "valid final step={} loss={:.6f} rf={:.6f} dur={:.6f} "
+                        "dur_mae={:.2f} dur_bias={:.2f}"
                     ).format(
                         step,
                         valid_metrics["loss"],
                         valid_metrics["rf_loss"],
                         valid_metrics["duration_loss"],
                         valid_metrics["duration_mae_frames"],
+                        valid_metrics["duration_bias_frames"],
                     )
                     if duration_only:
                         group_suffix = duration_condition_group_log_suffix(valid_metrics)
@@ -2257,9 +2621,10 @@ def _run_training_loop(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     "valid/loss": valid_metrics["loss"],
                     "valid/rf_loss": valid_metrics["rf_loss"],
                 }
-                if raw_model.cfg.use_duration_predictor:
+                if raw_model.cfg.use_duration_predictor and not meanflow_mode:
                     metrics["valid/duration_loss"] = valid_metrics["duration_loss"]
                     metrics["valid/duration_mae_frames"] = valid_metrics["duration_mae_frames"]
+                    metrics.update(duration_length_bucket_prefixed_metrics("valid", valid_metrics))
                     if duration_only:
                         metrics.update(
                             duration_condition_group_prefixed_metrics(
@@ -2382,6 +2747,7 @@ def main() -> None:
         run_uuid,
         tokenizer,
     ) = _setup_metrics_and_tokenizers(
+        resume_base_init=resume_base_init,
         args=args,
         distributed=distributed,
         is_main_process=is_main_process,
@@ -2421,6 +2787,7 @@ def main() -> None:
         base_init,
         ckpt,
         dataloader_state,
+        meanflow_teacher,
         model,
         optimizer,
         progress,
@@ -2499,9 +2866,14 @@ def main() -> None:
         world_size=world_size,
         enabled=train_cfg.progress,
         show_all_ranks=train_cfg.progress_all_ranks,
-        description="Train Duration" if train_cfg.train_mode == "duration_only" else "Train RF",
+        description={
+            "duration_only": "Train Duration",
+            "meanflow_distill": "Train MeanFlow",
+            "rf": "Train RF",
+        }[train_cfg.train_mode],
     )
     _run_training_loop(
+        meanflow_teacher=meanflow_teacher,
         _maybe_emit_samples=_maybe_emit_samples,
         args=args,
         base_init=base_init,

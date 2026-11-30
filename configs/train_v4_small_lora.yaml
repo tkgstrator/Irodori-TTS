@@ -113,4 +113,4 @@ sample_generation:
   cfg_scale_caption: 3.0
   cfg_scale_speaker: 5.0
   cfg_guidance_mode: independent
-  codec_device: cpu
+  codec_device: cuda

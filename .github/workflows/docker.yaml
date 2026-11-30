@@ -2,16 +2,7 @@ name: Docker
 
 on:
   push:
-    branches: [master, develop]
     tags: ["v*"]
-  pull_request:
-    paths:
-      - docker/**
-      - pyproject.toml
-      - uv.lock
-      - .python-version
-      - .github/workflows/docker.yaml
-  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -48,17 +39,11 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
           tags: |
-            type=ref,event=branch
-            type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=long
-            type=raw,value=latest,enable={{is_default_branch}}
 
-      # Pull requests build to verify the Dockerfile still works; only pushes
-      # publish, so a fork PR never needs registry credentials.
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -68,7 +53,7 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile }}
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.image }}

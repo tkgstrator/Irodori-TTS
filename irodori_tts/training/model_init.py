@@ -23,6 +23,24 @@ from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.tokenizer import PretrainedTextTokenizer
 from irodori_tts.training.cli_args import _lora_field_cli_explicit
 
+MEANFLOW_RESUME_OBJECTIVE_FIELDS = (
+    "teacher_checkpoint",
+    "teacher_steps",
+    "meanflow_anchor_prob",
+    "meanflow_time_logit_mean",
+    "meanflow_time_logit_std",
+    "meanflow_adaptive_weight_power",
+    "meanflow_adaptive_weight_eps",
+    "meanflow_cfg_text_scale",
+    "meanflow_cfg_speaker_scale",
+    "meanflow_cfg_caption_scale",
+    "meanflow_cfg_min_t",
+    "meanflow_cfg_max_t",
+    "text_condition_dropout",
+    "speaker_condition_dropout",
+    "caption_condition_dropout",
+)
+
 SAFETENSORS_CONFIG_META_KEY = "config_json"
 SAFETENSORS_TEXT_ENCODER_CONFIG_META_KEY = "text_encoder_config_json"
 SAFETENSORS_INFERENCE_CONFIG_KEYS = {
@@ -93,6 +111,7 @@ def validate_pretrained_backbone_dim(
     expected_dim: int | None,
     local_files_only: bool = False,
     revision: str | None = None,
+    config_dict: dict[str, object] | None = None,
 ) -> int:
     try:
         from transformers import AutoConfig
@@ -102,12 +121,19 @@ def validate_pretrained_backbone_dim(
             "Install with `pip install transformers sentencepiece`."
         ) from exc
 
-    text_cfg = AutoConfig.from_pretrained(
-        repo_id,
-        trust_remote_code=False,
-        local_files_only=local_files_only,
-        revision=revision,
-    )
+    if config_dict is None:
+        text_cfg = AutoConfig.from_pretrained(
+            repo_id,
+            trust_remote_code=False,
+            local_files_only=local_files_only,
+            revision=revision,
+        )
+    else:
+        raw_config = dict(config_dict)
+        model_type = raw_config.pop("model_type", None)
+        if not isinstance(model_type, str) or not model_type:
+            raise ValueError("Embedded pretrained text encoder config has no model_type.")
+        text_cfg = AutoConfig.for_model(model_type, **raw_config)
     hidden_size = getattr(text_cfg, "hidden_size", None)
     if hidden_size is None:
         encoder_cfg = getattr(text_cfg, "encoder", None)
@@ -129,12 +155,14 @@ def validate_text_backbone_dim(
     model_cfg: ModelConfig,
     *,
     local_files_only: bool = False,
+    config_dict: dict[str, object] | None = None,
 ) -> int:
     return validate_pretrained_backbone_dim(
         repo_id=model_cfg.text_tokenizer_repo,
         expected_dim=(None if model_cfg.use_pretrained_text_encoder else int(model_cfg.text_dim)),
         local_files_only=local_files_only,
         revision=model_cfg.text_encoder_revision,
+        config_dict=config_dict,
     )
 
 
@@ -142,6 +170,7 @@ def validate_caption_backbone_dim(
     model_cfg: ModelConfig,
     *,
     local_files_only: bool = False,
+    config_dict: dict[str, object] | None = None,
 ) -> int:
     return validate_pretrained_backbone_dim(
         repo_id=model_cfg.caption_tokenizer_repo_resolved,
@@ -150,6 +179,7 @@ def validate_caption_backbone_dim(
         ),
         local_files_only=local_files_only,
         revision=model_cfg.text_encoder_revision,
+        config_dict=config_dict,
     )
 
 
@@ -315,7 +345,7 @@ def _load_model_state_from_checkpoint(  # noqa: C901
     )
 
 
-def _check_model_config_compatibility(  # noqa: C901, PLR0913
+def _check_model_config_compatibility(  # noqa: C901, PLR0912, PLR0913
     checkpoint_path: Path,
     checkpoint_model_cfg: dict | None,
     current_model_cfg: ModelConfig,
@@ -499,6 +529,52 @@ def _check_model_config_compatibility(  # noqa: C901, PLR0913
                     ),
                 ]
             )
+
+    if checkpoint_cfg.use_duration_predictor and current_model_cfg.use_duration_predictor:
+        comparisons.extend(
+            [
+                (
+                    "duration_aux_dim",
+                    checkpoint_cfg.duration_aux_dim,
+                    current_model_cfg.duration_aux_dim,
+                ),
+                (
+                    "duration_hidden_dim",
+                    checkpoint_cfg.duration_hidden_dim,
+                    current_model_cfg.duration_hidden_dim,
+                ),
+                (
+                    "duration_layers",
+                    checkpoint_cfg.duration_layers,
+                    current_model_cfg.duration_layers,
+                ),
+                (
+                    "duration_attention_heads",
+                    checkpoint_cfg.duration_attention_heads,
+                    current_model_cfg.duration_attention_heads,
+                ),
+                (
+                    "duration_architecture",
+                    checkpoint_cfg.duration_architecture,
+                    current_model_cfg.duration_architecture,
+                ),
+                (
+                    "duration_speaker_fusion",
+                    checkpoint_cfg.duration_speaker_fusion,
+                    current_model_cfg.duration_speaker_fusion,
+                ),
+                (
+                    "duration_caption_fusion",
+                    checkpoint_cfg.duration_caption_fusion,
+                    current_model_cfg.duration_caption_fusion,
+                ),
+                (
+                    "duration_caption_pooling",
+                    checkpoint_cfg.duration_caption_pooling,
+                    current_model_cfg.duration_caption_pooling,
+                ),
+            ]
+        )
 
     for key, checkpoint_value, current_value in comparisons:
         if checkpoint_value != current_value:
@@ -1081,3 +1157,95 @@ def _apply_base_initialization(  # noqa: C901, PLR0912, PLR0913, PLR0915
         return
 
     raise ValueError(f"Unsupported base_init mode: {mode!r}")
+
+
+def _resolve_bundled_tokenizer_source(checkpoint_path: Path) -> Path | None:
+    for candidate in (
+        checkpoint_path.parent / "tokenizer",
+        checkpoint_path.parent.parent / "tokenizer",
+    ):
+        if (candidate / "tokenizer_config.json").is_file():
+            return candidate
+    return None
+
+
+def _exported_condition_checkpoint(
+    *, init_checkpoint: str | None, resume: str | None, base_init: object
+) -> tuple[Path, dict[str, object]] | None:
+    """The checkpoint a run starts from and its embedded text encoder config, if it was
+    exported with its tokenizer and config."""
+    if init_checkpoint is not None:
+        checkpoint = _normalize_checkpoint_path(init_checkpoint)
+    elif resume is not None:
+        checkpoint = _normalize_checkpoint_path(resume)
+    elif (
+        isinstance(base_init, dict)
+        and base_init.get("mode") == "checkpoint"
+        and isinstance(base_init.get("checkpoint_path"), str)
+        and base_init["checkpoint_path"]
+    ):
+        checkpoint = _normalize_checkpoint_path(base_init["checkpoint_path"])
+    else:
+        return None
+    if not (checkpoint.parent / "tokenizer" / "tokenizer_config.json").is_file():
+        return None
+    config = _load_embedded_text_encoder_config(checkpoint)
+    return None if config is None else (checkpoint, config)
+
+
+def _load_embedded_text_encoder_config(checkpoint_path: Path) -> dict[str, object] | None:
+    """Read condition-backbone config without materializing checkpoint weights."""
+    if checkpoint_path.suffix.lower() == ".safetensors":
+        from safetensors import safe_open
+
+        with safe_open(str(checkpoint_path), framework="pt", device="cpu") as handle:
+            raw_config = (handle.metadata() or {}).get(SAFETENSORS_TEXT_ENCODER_CONFIG_META_KEY)
+        if raw_config is None:
+            return None
+        parsed = json.loads(raw_config)
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"Embedded text encoder config must be a dictionary: {checkpoint_path}"
+            )
+        return parsed
+
+    from irodori_tts.training.checkpointing import _load_checkpoint_payload
+
+    payload = _load_checkpoint_payload(checkpoint_path, map_location="cpu")
+    raw_config = payload.get("text_encoder_config")
+    if raw_config is not None and not isinstance(raw_config, dict):
+        raise ValueError(f"Checkpoint text_encoder_config must be a dictionary: {checkpoint_path}")
+    return raw_config
+
+
+def _validate_meanflow_resume_objective(
+    train_cfg: TrainConfig,
+    *,
+    resume_train_cfg: dict | None,
+    resume_model_cfg: dict | None,
+) -> None:
+    """Prevent a MeanFlow checkpoint and Muon state resuming onto a new target."""
+    if not isinstance(resume_train_cfg, dict):
+        raise ValueError("MeanFlow resume checkpoint is missing train_config provenance.")  # noqa: TRY004
+    if str(resume_train_cfg.get("train_mode", "")).strip().lower() != "meanflow_distill":
+        raise ValueError("MeanFlow training can only resume a meanflow_distill checkpoint.")
+    if not isinstance(resume_model_cfg, dict):
+        raise ValueError("MeanFlow resume checkpoint is missing model_config provenance.")  # noqa: TRY004
+    if str(resume_model_cfg.get("flow_parameterization", "")).strip().lower() != "meanflow":
+        raise ValueError("MeanFlow resume checkpoint must contain a MeanFlow student.")
+
+    for field in MEANFLOW_RESUME_OBJECTIVE_FIELDS:
+        if field not in resume_train_cfg:
+            raise ValueError(
+                f"MeanFlow resume checkpoint is missing objective field train.{field}."
+            )
+        current_value = getattr(train_cfg, field)
+        resume_value = resume_train_cfg[field]
+        if field == "teacher_checkpoint":
+            current_value = str(_normalize_checkpoint_path(current_value))
+            resume_value = str(_normalize_checkpoint_path(resume_value))
+        if current_value != resume_value:
+            raise ValueError(
+                f"MeanFlow resume checkpoint expects train.{field}={resume_value!r}, "
+                f"but current config requests {current_value!r}."
+            )
