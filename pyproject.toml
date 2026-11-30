@@ -177,7 +177,7 @@ ignore = [
     "N", "A", "ISC", "ICN", "PIE", "TID",
     "PERF", "FURB", "LOG", "G", "DTZ", "TRY", "SLF",
 ]
-"irodori_tts/{codec,config,dataset,duration,gradio_emoji_palette,inference_runtime,lora,model,optim,progress,quantization,rf,speaker_inversion,text_normalization,tokenizer}.py" = [
+"irodori_tts/{attention,codec,config,dataset,duration,gradio_emoji_palette,inference_runtime,length_check,lora,meanflow,model,optim,progress,quantization,rf,speaker_inversion,text_normalization,token_split,tokenizer}.py" = [
     "C90", "PL", "SIM", "RET", "ARG", "PTH", "RUF",
     "N", "A", "ISC", "ICN", "PIE", "TID",
     "PERF", "FURB", "LOG", "G", "DTZ", "TRY", "SLF",
@@ -196,6 +196,7 @@ exclude = [
     "infer.py",
     "prepare_manifest.py",
     "quantize_checkpoint.py",
+    "irodori_tts/attention.py",
     "irodori_tts/codec.py",
     "irodori_tts/config.py",
     "irodori_tts/dataset.py",
@@ -203,7 +204,9 @@ exclude = [
     "irodori_tts/gradio_emoji_palette.py",
     "irodori_tts/inference_runtime.py",
     "irodori_tts/__init__.py",
+    "irodori_tts/length_check.py",
     "irodori_tts/lora.py",
+    "irodori_tts/meanflow.py",
     "irodori_tts/model.py",
     "irodori_tts/optim.py",
     "irodori_tts/progress.py",
@@ -211,6 +214,7 @@ exclude = [
     "irodori_tts/rf.py",
     "irodori_tts/speaker_inversion.py",
     "irodori_tts/text_normalization.py",
+    "irodori_tts/token_split.py",
     "irodori_tts/tokenizer.py",
 ]
 quote-style = "double"
