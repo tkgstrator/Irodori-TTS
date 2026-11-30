@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import time
 from datetime import datetime
 from pathlib import Path
 
 import gradio as gr
 
+from irodori_tts import length_check
 from irodori_tts.gradio_emoji_palette import EMOJI_PALETTE_CSS, build_emoji_palette
 from irodori_tts.inference_runtime import (
     RuntimeKey,
@@ -197,12 +199,12 @@ def _load_model(
         codec_device=codec_device,
         codec_precision=codec_precision,
     )
-    _, reloaded = get_cached_runtime(runtime_key)
+    runtime, reloaded = get_cached_runtime(runtime_key)
     if reloaded:
         status = "loaded model into memory"
     else:
         status = "model already loaded; reused existing runtime"
-    return (
+    status_text = (
         f"{status}\n"
         f"checkpoint: {runtime_key.checkpoint}\n"
         f"model_device: {runtime_key.model_device}\n"
@@ -210,6 +212,7 @@ def _load_model(
         f"codec_device: {runtime_key.codec_device}\n"
         f"codec_precision: {runtime_key.codec_precision}"
     )
+    return status_text
 
 
 def _run_generation(
@@ -222,7 +225,7 @@ def _run_generation(
     uploaded_audio: object,
     uploaded_speaker_embedding: object,
     speaker_embedding_path_raw: str,
-    num_steps: int,
+    num_steps: str | None,
     num_candidates: int,
     seed_raw: str,
     seconds_raw: str,
@@ -243,6 +246,7 @@ def _run_generation(
     speaker_kv_min_t_raw: str,
     speaker_kv_max_layers_raw: str,
     lora_adapter_raw: str,
+    length_check_enabled: bool = False,
 ) -> tuple[object, ...]:
     def stdout_log(msg: str) -> None:
         print(msg, flush=True)
@@ -262,6 +266,10 @@ def _run_generation(
         raise ValueError("num_candidates must be >= 1.")
     if requested_candidates > MAX_GRADIO_CANDIDATES:
         raise ValueError(f"num_candidates must be <= {MAX_GRADIO_CANDIDATES}.")
+
+    parsed_num_steps = _parse_optional_int(num_steps, "num_steps")
+    if parsed_num_steps is not None and parsed_num_steps < 1:
+        raise ValueError("num_steps must be >= 1 or blank.")
 
     cfg_scale = _parse_optional_float(cfg_scale_raw, "cfg_scale")
     truncation_factor = _parse_optional_float(truncation_factor_raw, "truncation_factor")
@@ -312,7 +320,17 @@ def _run_generation(
     elif ref_wavs:
         stdout_log(f"[gradio] reference clips: {len(ref_wavs)}")
 
-    result = runtime.synthesize(
+    synthesize = runtime.synthesize
+    length_check_info: dict | None = None
+    if length_check_enabled:
+
+        def synthesize(request, log_fn=None):
+            nonlocal length_check_info
+            result, length_check_info = length_check.synthesize(runtime, request, log_fn=log_fn)
+            return result
+
+    t_generate = time.perf_counter()
+    result = synthesize(
         SamplingRequest(
             text=str(text),
             ref_wav=None,
@@ -328,7 +346,7 @@ def _run_generation(
             duration_scale=float(duration_scale),
             max_ref_seconds=None,
             max_text_len=None,
-            num_steps=int(num_steps),
+            num_steps=parsed_num_steps,
             seed=None if seed is None else int(seed),
             cfg_guidance_mode=str(cfg_guidance_mode),
             cfg_scale_text=float(cfg_scale_text),
@@ -350,6 +368,7 @@ def _run_generation(
         ),
         log_fn=stdout_log,
     )
+    generate_sec = time.perf_counter() - t_generate
 
     out_dir = Path("gradio_outputs")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -368,6 +387,11 @@ def _run_generation(
         runtime_msg,
         f"seed_used: {result.used_seed}",
         f"candidates: {len(result.audios)}",
+        *(
+            [f"length_check: {length_check_info} (total {generate_sec:.2f}s)"]
+            if length_check_info is not None
+            else []
+        ),
         *[f"saved[{i}]: {path}" for i, path in enumerate(out_paths, start=1)],
         *result.messages,
     ]
@@ -401,7 +425,7 @@ def build_ui() -> gr.Blocks:
         gr.Markdown("# Irodori-TTS Inference (Cached Runtime)")
         gr.Markdown(
             "Reference-audio cloning / Speaker Inversion UI. "
-            "Irodori-TTS-v4-Small is used by default; unchanged settings reuse the cached runtime."
+            "Irodori-TTS-v4.1-Small is used by default; unchanged settings reuse the cached runtime."
         )
 
         with gr.Row():
@@ -478,7 +502,12 @@ def build_ui() -> gr.Blocks:
 
         with gr.Accordion("Sampling", open=True):
             with gr.Row():
-                num_steps = gr.Slider(label="Num Steps", minimum=1, maximum=120, value=40, step=1)
+                num_steps = gr.Textbox(
+                    label="Num Steps",
+                    value="",
+                    placeholder="Auto (RF: 40, MeanFlow: 4)",
+                    info="Blank: model default (RF: 40, MeanFlow: 4).",
+                )
                 num_candidates = gr.Slider(
                     label="Num Candidates",
                     minimum=1,
@@ -494,6 +523,19 @@ def build_ui() -> gr.Blocks:
                     maximum=1.5,
                     value=1.0,
                     step=0.01,
+                )
+
+            with gr.Row():
+                length_check_enabled = gr.Checkbox(
+                    label="Length Check (two-pass)",
+                    value=False,
+                    info=(
+                        "When the predicted duration is longer than the reading needs (extra speech or "
+                        "repetition at the end), measure where the reading ends and re-synthesize with "
+                        "the same seed. v4.1-Small (RF) with independent CFG only; ignored when "
+                        "Seconds is set or Num Candidates > 1. A re-synthesized line takes about "
+                        "twice as long."
+                    ),
                 )
 
             with gr.Row():
@@ -608,6 +650,7 @@ def build_ui() -> gr.Blocks:
                 speaker_kv_min_t_raw,
                 speaker_kv_max_layers_raw,
                 lora_adapter_raw,
+                length_check_enabled,
             ],
             outputs=[*out_audios, out_log, out_timing],
         )

@@ -126,3 +126,76 @@ def duration_condition_group_prefixed_metrics(
         ):
             out[f"{prefix}/{metric_name}"] = metrics[metric_name]
     return out
+
+
+DURATION_LENGTH_BUCKETS = (
+    ("frames_1_100", 1, 100),
+    ("frames_101_200", 101, 200),
+    ("frames_201_400", 201, 400),
+    ("frames_401_750", 401, 750),
+)
+
+
+DURATION_LENGTH_BUCKET_TOTAL_SIZE = len(DURATION_LENGTH_BUCKETS) * 3
+
+
+def duration_length_bucket_totals(
+    *,
+    pred_frames: torch.Tensor,
+    target_frames: torch.Tensor,
+) -> torch.Tensor:
+    totals = torch.zeros(
+        DURATION_LENGTH_BUCKET_TOTAL_SIZE,
+        device=pred_frames.device,
+        dtype=torch.float64,
+    )
+    target = target_frames.float()
+    error = pred_frames.float() - target
+    for bucket_index, (_, lower, upper) in enumerate(DURATION_LENGTH_BUCKETS):
+        mask = (target >= float(lower)) & (target <= float(upper))
+        if not mask.any():
+            continue
+        offset = bucket_index * 3
+        totals[offset] = error[mask].abs().detach().double().sum()
+        totals[offset + 1] = error[mask].detach().double().sum()
+        totals[offset + 2] = mask.sum().double()
+    return totals
+
+
+def duration_length_bucket_metrics(totals: torch.Tensor) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+    total_absolute_error = 0.0
+    total_error = 0.0
+    total_count = 0.0
+    for bucket_index, (bucket_name, _, _) in enumerate(DURATION_LENGTH_BUCKETS):
+        offset = bucket_index * 3
+        count = max(float(totals[offset + 2].item()), 0.0)
+        error_sum = float(totals[offset + 1].item())
+        metrics[f"duration_mae_{bucket_name}"] = (
+            float(totals[offset].item() / count) if count > 0.0 else 0.0
+        )
+        metrics[f"duration_bias_{bucket_name}"] = error_sum / count if count > 0.0 else 0.0
+        metrics[f"duration_samples_{bucket_name}"] = count
+        total_absolute_error += float(totals[offset].item())
+        total_error += error_sum
+        total_count += count
+    metrics["duration_mae_frames"] = (
+        total_absolute_error / total_count if total_count > 0.0 else 0.0
+    )
+    metrics["duration_bias_frames"] = total_error / total_count if total_count > 0.0 else 0.0
+    return metrics
+
+
+def duration_length_bucket_prefixed_metrics(
+    prefix: str,
+    metrics: dict[str, float],
+) -> dict[str, float]:
+    out = {f"{prefix}/duration_bias_frames": metrics["duration_bias_frames"]}
+    for bucket_name, _, _ in DURATION_LENGTH_BUCKETS:
+        for metric_name in (
+            f"duration_mae_{bucket_name}",
+            f"duration_bias_{bucket_name}",
+            f"duration_samples_{bucket_name}",
+        ):
+            out[f"{prefix}/{metric_name}"] = metrics[metric_name]
+    return out
