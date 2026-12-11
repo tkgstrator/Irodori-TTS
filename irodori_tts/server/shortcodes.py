@@ -1,63 +1,72 @@
-"""Shortcode-to-emoji mapping for Irodori-TTS style/effect annotations.
+"""``{shortcode}`` annotations from the v4 API, rewritten for the v5 model.
 
-Upstream reference: https://huggingface.co/Aratako/Irodori-TTS-500M/blob/main/EMOJI_ANNOTATIONS.md
+v4 checkpoints were steered by emoji, and this server let clients write them
+as ``{chuckle}``. v5 drops emoji in favour of English tags written in the text:
+``[...]`` delivery and event tags and ``<whisper>…</whisper>``-style scoped
+tags (see docs/tag_examples.md). Those pass through here byte for byte.
+
+A known shortcode becomes the v5 tag that describes the same sound or
+delivery (every tag below appears in docs/tags.csv). A known shortcode with no
+v5 counterpart is removed, so the model never reads its name aloud. Anything
+else in braces is left as written.
 """
 
 from __future__ import annotations
 
 import re
 
-SHORTCODE_MAP: dict[str, str] = {
-    "angry": "😠",
-    "anxious": "😟",
-    "backchannel": "👌",
-    "cheerful": "😊",
-    "chuckle": "🤭",
-    "cough": "🤧",
-    "cry": "😭",
-    "drunk": "🥴",
-    "echo": "📢",
-    "exasperated": "🙄",
-    "fast": "⏩",
-    "gasp": "😮",
-    "gentle": "🫶",
-    "gulp": "🥤",
-    "heavy_breath": "🌬️",
-    "humming": "🎵",
-    "joyful": "😆",
-    "kiss": "💋",
-    "lick": "👅",
-    "muffled": "🤐",
-    "painful": "😖",
-    "panic": "😰",
-    "pant": "🥵",
-    "pause": "⏸️",
-    "phone": "📞",
-    "pleading": "🙏",
-    "relieved": "😌",
-    "scream": "😱",
-    "shy": "🫣",
-    "sigh": "😮‍💨",
-    "sleepy": "😪",
-    "slow": "🐢",
-    "surprised": "😲",
-    "teasing": "😏",
-    "trembling": "🥺",
-    "tsk": "😒",
-    "whisper": "👂",
-    "wondering": "🤔",
-    "yawn": "🥱",
+SHORTCODE_TAGS: dict[str, str | None] = {
+    "angry": "[angry]",
+    "anxious": "[anxious]",
+    "backchannel": "[affirmative hum]",
+    "cheerful": "[cheerful]",
+    "chuckle": "[chuckle]",
+    "cough": "[cough]",
+    "cry": "[crying]",
+    "drunk": "[slurred]",
+    "echo": None,
+    "exasperated": "[exasperated]",
+    "fast": "[fast]",
+    "gasp": "[gasp]",
+    "gentle": "[gentle]",
+    "gulp": "[audible gulp]",
+    "heavy_breath": "[heavy breath]",
+    "humming": "[humming]",
+    "joyful": "[joyful]",
+    "kiss": "[kiss sound]",
+    "lick": None,
+    "muffled": "[muffled]",
+    "painful": "[pained]",
+    "panic": "[panicked]",
+    "pant": "[pant]",
+    "pause": "[pause]",
+    "phone": None,
+    "pleading": "[pleading]",
+    "relieved": "[relieved]",
+    "scream": "[screaming]",
+    "shy": "[shy]",
+    "sigh": "[sigh]",
+    "sleepy": "[sleepy]",
+    "slow": "[slow]",
+    "surprised": "[surprised]",
+    "teasing": "[teasing]",
+    "trembling": "[trembling]",
+    "tsk": "[tongue click]",
+    "whisper": "[whispering]",
+    "wondering": "[wondering]",
+    "yawn": "[yawn]",
 }
 
 _SHORTCODE_RE = re.compile(r"\{([a-z_]+)\}")
 
 
-def expand_shortcodes(text: str) -> str:
-    """Replace ``{shortcode}`` occurrences with their emoji equivalents.
+def _replace(match: re.Match[str]) -> str:
+    name = match.group(1)
+    if name not in SHORTCODE_TAGS:
+        return match.group(0)
+    return SHORTCODE_TAGS[name] or ""
 
-    Unknown shortcodes are left as-is.
-    """
-    return _SHORTCODE_RE.sub(
-        lambda m: SHORTCODE_MAP.get(m.group(1), m.group(0)),
-        text,
-    )
+
+def expand_shortcodes(text: str) -> str:
+    """Rewrite known ``{shortcode}``s as v5 tags; leave everything else untouched."""
+    return _SHORTCODE_RE.sub(_replace, text)

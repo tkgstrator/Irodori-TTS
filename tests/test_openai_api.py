@@ -265,9 +265,46 @@ class TestSamplingRequest:
         assert request.seed == 42
         assert request.num_steps == 12
 
-    def test_shortcodes_are_expanded(self, client: TestClient, calls: dict[str, Any]):
+    def test_shortcodes_become_v5_tags(self, client: TestClient, calls: dict[str, Any]):
         client.post("/v1/audio/speech", json=speech_body(input="ねえ{cheerful}"))
-        assert calls["made"]["base"].last_request.text == "ねえ😊"
+        assert calls["made"]["base"].last_request.text == "ねえ[cheerful]"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "[gentle, reassuring]大丈夫だよ。[soft inhalation]ゆっくりでいいから。",
+            "<soft>[tender, breathy]おかえりなさい。</soft>",
+            "見て見て、<emphasis>ついに</emphasis>完成!<whisper>内緒ね</whisper>",
+            "<fast>早口</fast>と<slow>ゆっくり</slow>、<stress>強調</stress>、<forceful>力強く</forceful>",
+        ],
+    )
+    def test_v5_tags_reach_the_sampler_unchanged(
+        self, client: TestClient, calls: dict[str, Any], text: str
+    ):
+        assert client.post("/v1/audio/speech", json=speech_body(input=text)).status_code == 200
+        assert calls["made"]["base"].last_request.text == text
+
+    def test_no_speaker_condition_is_sent(self, client: TestClient, calls: dict[str, Any]):
+        """Voices are LoRAs trained without a reference clip."""
+        client.post("/v1/audio/speech", json=speech_body())
+        request = calls["made"]["base"].last_request
+        assert request.speaker_kind == "none"
+        assert request.voice_caption is None
+        assert request.lora_adapter is None
+
+    def test_runtime_validation_error_is_a_400(self, client: TestClient, calls: dict[str, Any]):
+        """v5 refuses over-long text instead of truncating it; that is the
+        caller's mistake, not a server failure."""
+
+        def reject(_runtime: Any) -> None:
+            raise ValueError("text row 0: 900 tokens outside [1,512]; truncation is disabled")
+
+        calls["made"]["base"].on_synthesize = reject
+        response = client.post("/v1/audio/speech", json=speech_body())
+        assert response.status_code == 400
+        error = response.json()["error"]
+        assert error["type"] == "invalid_request_error"
+        assert "truncation is disabled" in error["message"]
 
 
 class TestOpenApiContract:

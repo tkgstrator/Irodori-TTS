@@ -20,12 +20,12 @@ from irodori_tts.server.schemas import (
     VoiceRef,
     _merge_defaults,
 )
-from irodori_tts.server.shortcodes import SHORTCODE_MAP, expand_shortcodes
+from irodori_tts.server.shortcodes import SHORTCODE_TAGS, expand_shortcodes
 from irodori_tts.server.synthesis import Synthesized, synthesize
 
 __all__ = [
     "MEDIA_TYPES",
-    "SHORTCODE_MAP",
+    "SHORTCODE_TAGS",
     "ApiError",
     "RuntimeRegistry",
     "ServerConfig",
