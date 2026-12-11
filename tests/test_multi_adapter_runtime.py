@@ -11,7 +11,9 @@ and synthesizes through the speech path, switching and evicting adapters.
 
 from __future__ import annotations
 
+import re
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +28,7 @@ from transformers import PreTrainedTokenizerFast
 from irodori_tts import inference_runtime
 from irodori_tts.checkpoint import build_export_config, build_export_metadata
 from irodori_tts.config import TrainConfig
+from irodori_tts.duration_units import bracket_token_codes
 from irodori_tts.inference_runtime import InferenceRuntime, SamplingRequest
 from irodori_tts.lora import apply_lora
 from irodori_tts.model import TextToLatentRFDiT
@@ -87,6 +90,14 @@ def release(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     base_model = TextToLatentRFDiT(cfg)
     with torch.no_grad():
         base_model.out_proj.weight.normal_(std=0.1)
+    # The Duration Predictor reads its bracket table from the weights, as in a release.
+    predictor = base_model.duration_predictor
+    predictor.set_bracket_codes(
+        bracket_token_codes(
+            PreTrainedTokenizerFast.from_pretrained(str(root / "tokenizer")),
+            predictor.bracket_codes.shape[0],
+        )
+    )
     base_state = {key: value.clone() for key, value in base_model.state_dict().items()}
     # Laid out as the HF release is: model.safetensors with tokenizer/ beside it.
     base_path = root / "model.safetensors"
@@ -232,3 +243,37 @@ def test_single_file_adapters_leave_no_staging_directories(registry: RuntimeRegi
 def test_v5_tags_are_accepted(registry: RuntimeRegistry):
     audio = _speak(registry, "alice", "[calm]<soft>hello world</soft>")
     assert torch.isfinite(audio).all()
+
+
+def _predicted_frames(result: Any) -> float:
+    """The Duration Predictor's raw estimate, before rounding to frames and clamping."""
+    match = next(
+        re.search(r"predicted duration frames=([0-9.]+)", message)
+        for message in result.messages
+        if "predicted duration frames=" in message
+    )
+    return float(match.group(1))
+
+
+def test_predicted_length_follows_the_active_adapter(registry: RuntimeRegistry):
+    """Production requests leave ``seconds`` unset. With ``lora_modules_to_save: auto``
+    each adapter carries its own Duration Predictor, which must switch with the adapter
+    and come back unchanged after an eviction."""
+    request = SamplingRequest(text="hello world", num_steps=2, seed=7, trim_tail=False)
+
+    def predicted(speaker: str, *, keep_adapter: bool = True) -> float:
+        with registry.acquire(SPEAKERS[speaker]) as (runtime, _):
+            spoken = replace(request, keep_adapter=keep_adapter)
+            result = runtime.synthesize(spoken)
+            # The length that synthesis used is the one predict_seconds reports.
+            seconds = runtime.predict_seconds(spoken)
+            assert result.audio.shape[-1] == round(seconds * result.sample_rate)
+            return _predicted_frames(result)
+
+    alice, bob = predicted("alice"), predicted("bob")
+    assert alice != bob
+    assert predicted("alice", keep_adapter=False) not in (alice, bob)  # the base model's
+    predicted("carol")  # two slots, alice pinned: bob is evicted
+    assert SPEAKERS["bob"] not in _peft_adapters(registry)
+    assert predicted("bob") == bob
+    assert predicted("alice") == alice
