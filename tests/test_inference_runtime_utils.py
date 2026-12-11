@@ -1,44 +1,40 @@
-"""Characterization tests for the pure helpers in irodori_tts.inference_runtime.
+"""Characterization tests for the pure helpers of the inference runtime.
 
-These pin down the behavior of the module as it exists today, before its
-contents are split into smaller modules. Nothing here loads a checkpoint,
-a codec, or a model: only CPU-testable helpers and the import surface that
-server.py / infer.py / the gradio apps rely on.
+Nothing here loads a checkpoint, a codec, or a model: only CPU-testable helpers and the
+import surface that server.py, infer.py, gradio_app.py and scripts/** rely on. The v5
+runtime moved some of them into irodori_tts.audio_io, irodori_tts.devices and
+irodori_tts.request; inference_runtime re-exports what callers import from it.
 """
 
 from __future__ import annotations
 
-import ast
 import dataclasses
 import importlib
-import pathlib
 
 import pytest
 import torch
 import torchaudio
 
-from irodori_tts import inference_runtime
 from irodori_tts.inference_runtime import (
     RuntimeKey,
     SamplingRequest,
-    _coerce_latent_shape,
+    batch_compatibility_key,
     default_runtime_device,
     find_flattening_point,
     list_available_runtime_devices,
     list_available_runtime_precisions,
-    resolve_cfg_scales,
     resolve_runtime_device,
     resolve_runtime_dtype,
     save_wav,
 )
 
-# Names that server.py, infer.py, gradio_app.py, gradio_app_voicedesign.py,
-# irodori_tts/training_samples.py and scripts/** import by name.
+# Names that server.py, infer.py, gradio_app.py and scripts/** import by name.
 PUBLIC_API_NAMES = (
     "InferenceRuntime",
     "RuntimeKey",
     "SamplingRequest",
     "SamplingResult",
+    "batch_compatibility_key",
     "clear_cached_runtime",
     "default_runtime_device",
     "download_hf_checkpoint",
@@ -46,197 +42,10 @@ PUBLIC_API_NAMES = (
     "get_cached_runtime",
     "list_available_runtime_devices",
     "list_available_runtime_precisions",
-    "resolve_cfg_scales",
     "resolve_runtime_device",
     "resolve_runtime_dtype",
     "save_wav",
 )
-
-# Underscored, but imported across module boundaries anyway, so a move that
-# drops them breaks convert_checkpoint_to_safetensors.py / quantize_checkpoint.py.
-CROSS_MODULE_PRIVATE_NAMES = ("_coerce_latent_shape", "_load_checkpoint_for_inference")
-
-
-# ===================================================================
-# resolve_cfg_scales
-# ===================================================================
-
-
-class TestResolveCfgScales:
-    def test_passthrough_independent(self):
-        text, caption, speaker, messages = resolve_cfg_scales(
-            cfg_guidance_mode="independent",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=2.0,
-            cfg_scale_speaker=5.0,
-            cfg_scale=None,
-        )
-        assert text == pytest.approx(3.0)
-        assert caption == pytest.approx(2.0)
-        assert speaker == pytest.approx(5.0)
-        assert messages == []
-
-    def test_cfg_scale_overrides_all_three(self):
-        text, caption, speaker, messages = resolve_cfg_scales(
-            cfg_guidance_mode="independent",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=2.0,
-            cfg_scale_speaker=5.0,
-            cfg_scale=1.5,
-        )
-        assert (text, caption, speaker) == pytest.approx((1.5, 1.5, 1.5))
-        assert messages == []
-
-    def test_values_are_coerced_to_float(self):
-        text, caption, speaker, _ = resolve_cfg_scales(
-            cfg_guidance_mode="independent",
-            cfg_scale_text=3,
-            cfg_scale_caption=2,
-            cfg_scale_speaker=1,
-            cfg_scale=None,
-        )
-        assert isinstance(text, float)
-        assert isinstance(caption, float)
-        assert isinstance(speaker, float)
-
-    def test_joint_accepts_equal_scales(self):
-        text, caption, speaker, messages = resolve_cfg_scales(
-            cfg_guidance_mode="joint",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=3.0,
-            cfg_scale_speaker=3.0,
-            cfg_scale=None,
-        )
-        assert (text, caption, speaker) == pytest.approx((3.0, 3.0, 3.0))
-        assert messages == []
-
-    def test_joint_rejects_mismatched_scales(self):
-        with pytest.raises(ValueError, match="cfg_guidance_mode='joint' requires equal"):
-            resolve_cfg_scales(
-                cfg_guidance_mode="joint",
-                cfg_scale_text=3.0,
-                cfg_scale_caption=2.0,
-                cfg_scale_speaker=3.0,
-                cfg_scale=None,
-            )
-
-    def test_joint_tolerates_tiny_difference(self):
-        text, caption, speaker, _ = resolve_cfg_scales(
-            cfg_guidance_mode="joint",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=3.0000001,
-            cfg_scale_speaker=3.0,
-            cfg_scale=None,
-        )
-        assert (text, speaker) == pytest.approx((3.0, 3.0))
-        assert caption == pytest.approx(3.0)
-
-    def test_joint_with_explicit_cfg_scale_bypasses_mismatch(self):
-        text, caption, speaker, _ = resolve_cfg_scales(
-            cfg_guidance_mode="joint",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=2.0,
-            cfg_scale_speaker=5.0,
-            cfg_scale=4.0,
-        )
-        assert (text, caption, speaker) == pytest.approx((4.0, 4.0, 4.0))
-
-    def test_mode_is_case_and_whitespace_insensitive(self):
-        with pytest.raises(ValueError, match="requires equal"):
-            resolve_cfg_scales(
-                cfg_guidance_mode="  JOINT ",
-                cfg_scale_text=3.0,
-                cfg_scale_caption=2.0,
-                cfg_scale_speaker=3.0,
-                cfg_scale=None,
-            )
-
-    def test_unknown_mode_is_not_validated_here(self):
-        # cfg_guidance_mode is validated in synthesize(); this helper only
-        # special-cases "joint" and lets anything else through untouched.
-        text, caption, speaker, messages = resolve_cfg_scales(
-            cfg_guidance_mode="banana",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=2.0,
-            cfg_scale_speaker=5.0,
-            cfg_scale=None,
-        )
-        assert (text, caption, speaker) == pytest.approx((3.0, 2.0, 5.0))
-        assert messages == []
-
-    def test_speaker_disabled_zeroes_scale_and_warns(self):
-        text, caption, speaker, messages = resolve_cfg_scales(
-            cfg_guidance_mode="independent",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=2.0,
-            cfg_scale_speaker=5.0,
-            cfg_scale=None,
-            use_speaker_condition=False,
-        )
-        assert (text, caption) == pytest.approx((3.0, 2.0))
-        assert speaker == pytest.approx(0.0)
-        assert len(messages) == 1
-        assert "ignoring cfg_scale_speaker" in messages[0]
-
-    def test_speaker_disabled_stays_quiet_when_scale_already_zero(self):
-        _, _, speaker, messages = resolve_cfg_scales(
-            cfg_guidance_mode="independent",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=2.0,
-            cfg_scale_speaker=0.0,
-            cfg_scale=None,
-            use_speaker_condition=False,
-        )
-        assert speaker == pytest.approx(0.0)
-        assert messages == []
-
-    def test_joint_ignores_disabled_speaker_when_checking_equality(self):
-        _, _, speaker, messages = resolve_cfg_scales(
-            cfg_guidance_mode="joint",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=3.0,
-            cfg_scale_speaker=9.0,
-            cfg_scale=None,
-            use_speaker_condition=False,
-        )
-        assert speaker == pytest.approx(0.0)
-        assert len(messages) == 1
-
-    def test_disabled_caption_scale_is_returned_unchanged(self):
-        # Unlike the speaker scale, a caption scale is not zeroed when the
-        # caption condition is off: it is only skipped by the joint check.
-        _, caption, _, messages = resolve_cfg_scales(
-            cfg_guidance_mode="joint",
-            cfg_scale_text=3.0,
-            cfg_scale_caption=99.0,
-            cfg_scale_speaker=3.0,
-            cfg_scale=None,
-            use_caption_condition=False,
-        )
-        assert caption == pytest.approx(99.0)
-        assert messages == []
-
-    def test_non_positive_scales_are_excluded_from_joint_check(self):
-        text, caption, speaker, _ = resolve_cfg_scales(
-            cfg_guidance_mode="joint",
-            cfg_scale_text=-1.0,
-            cfg_scale_caption=3.0,
-            cfg_scale_speaker=3.0,
-            cfg_scale=None,
-        )
-        assert (text, caption, speaker) == pytest.approx((-1.0, 3.0, 3.0))
-
-    def test_all_scales_zero_is_accepted_in_joint_mode(self):
-        text, caption, speaker, messages = resolve_cfg_scales(
-            cfg_guidance_mode="joint",
-            cfg_scale_text=0.0,
-            cfg_scale_caption=0.0,
-            cfg_scale_speaker=0.0,
-            cfg_scale=None,
-        )
-        assert (text, caption, speaker) == pytest.approx((0.0, 0.0, 0.0))
-        assert messages == []
-
 
 # ===================================================================
 # find_flattening_point
@@ -295,46 +104,6 @@ class TestFindFlatteningPoint:
 
 
 # ===================================================================
-# _coerce_latent_shape
-# ===================================================================
-
-
-class TestCoerceLatentShape:
-    def test_time_major_is_returned_as_is(self):
-        latent = torch.arange(12.0).reshape(3, 4)
-        out = _coerce_latent_shape(latent, latent_dim=4)
-        assert out.shape == (3, 4)
-        assert torch.equal(out, latent)
-
-    def test_dim_major_is_transposed_and_contiguous(self):
-        latent = torch.arange(12.0).reshape(3, 4)
-        out = _coerce_latent_shape(latent, latent_dim=3)
-        assert out.shape == (4, 3)
-        assert out.is_contiguous()
-        assert torch.equal(out, latent.transpose(0, 1))
-
-    def test_leading_batch_of_one_is_squeezed(self):
-        latent = torch.arange(12.0).reshape(1, 3, 4)
-        assert _coerce_latent_shape(latent, latent_dim=4).shape == (3, 4)
-
-    def test_square_latent_prefers_time_major(self):
-        latent = torch.arange(16.0).reshape(4, 4)
-        assert torch.equal(_coerce_latent_shape(latent, latent_dim=4), latent)
-
-    def test_batched_latent_raises(self):
-        with pytest.raises(ValueError, match="Unsupported latent shape"):
-            _coerce_latent_shape(torch.zeros(2, 3, 4), latent_dim=4)
-
-    def test_one_dimensional_latent_raises(self):
-        with pytest.raises(ValueError, match="Unsupported latent shape"):
-            _coerce_latent_shape(torch.zeros(5), latent_dim=5)
-
-    def test_latent_dim_matching_neither_axis_raises(self):
-        with pytest.raises(ValueError, match="Could not infer latent layout"):
-            _coerce_latent_shape(torch.zeros(5, 7), latent_dim=4)
-
-
-# ===================================================================
 # RuntimeKey
 # ===================================================================
 
@@ -349,9 +118,7 @@ RUNTIME_KEY_ALTERNATIVES = {
     "codec_precision": "fp16",
     "codec_deterministic_encode": False,
     "codec_deterministic_decode": False,
-    "compile_model": True,
-    "compile_dynamic": True,
-    "split_rare_tokens": False,
+    "split_rare_tokens": True,
 }
 
 
@@ -364,8 +131,7 @@ class TestRuntimeKey:
         assert key.codec_precision == "fp32"
         assert key.codec_deterministic_encode is True
         assert key.codec_deterministic_decode is True
-        assert key.compile_model is False
-        assert key.compile_dynamic is False
+        assert key.split_rare_tokens is False
 
     def test_is_frozen(self):
         key = RuntimeKey(checkpoint="a", model_device="cpu")
@@ -404,10 +170,12 @@ class TestSamplingRequest:
     def test_only_text_is_required(self):
         req = SamplingRequest(text="こんにちは")
         assert req.text == "こんにちは"
-        assert req.caption is None
+        assert req.voice_caption is None
+        assert req.style_caption is None
         assert req.ref_wav is None
-        assert req.no_ref is False
+        assert req.speaker_kind == "none"
         assert req.lora_adapter is None
+        assert req.keep_adapter is False
 
     def test_documented_defaults(self):
         req = SamplingRequest(text="x")
@@ -416,16 +184,17 @@ class TestSamplingRequest:
         assert req.seconds is None
         assert req.duration_scale == pytest.approx(1.0)
         assert req.min_seconds == pytest.approx(0.5)
-        assert req.max_seconds == pytest.approx(30.0)
+        # None: the checkpoint's training clip length.
+        assert req.max_seconds is None
         assert req.max_ref_seconds is None
         assert req.ref_normalize_db == pytest.approx(-16.0)
         assert req.ref_ensure_max is True
         assert req.num_steps is None
         assert req.cfg_scale_text == pytest.approx(3.0)
-        assert req.cfg_scale_caption == pytest.approx(3.0)
+        assert req.cfg_scale_voice == pytest.approx(3.0)
+        assert req.cfg_scale_style == pytest.approx(5.0)
         assert req.cfg_scale_speaker == pytest.approx(5.0)
         assert req.cfg_guidance_mode == "independent"
-        assert req.cfg_scale is None
         assert req.cfg_min_t == pytest.approx(0.5)
         assert req.cfg_max_t == pytest.approx(1.0)
         assert req.speaker_uncond_mode == "mask"
@@ -446,6 +215,12 @@ class TestSamplingRequest:
         req.seed = 42
         assert req.seed == 42
         assert SamplingRequest(text="x", seed=42) == req
+
+    def test_keep_adapter_separates_batches(self):
+        """A batch shares one adapter state, so keep_adapter is part of its key."""
+        kept = batch_compatibility_key(SamplingRequest(text="x", keep_adapter=True))
+        base = batch_compatibility_key(SamplingRequest(text="x"))
+        assert kept != base
 
     def test_no_validation_at_construction(self):
         # Every constraint is enforced inside synthesize(), not on the dataclass.
@@ -472,6 +247,10 @@ class TestDeviceAndPrecision:
         # so callers see a RuntimeError rather than the friendlier ValueError.
         with pytest.raises(RuntimeError, match="device type at start of device string"):
             resolve_runtime_device("tpu")
+
+    def test_fp16_is_cuda_only(self):
+        with pytest.raises(ValueError, match="requires CUDA"):
+            resolve_runtime_dtype(precision="fp16", device=torch.device("cpu"))
 
     def test_cpu_only_supports_fp32(self):
         assert list_available_runtime_precisions("cpu") == ["fp32"]
@@ -542,51 +321,19 @@ class TestSaveWav:
 # ===================================================================
 
 
-class TestCheckpointLoaderCallSites:
-    """`_load_checkpoint_for_inference` is unpacked, never inspected.
-
-    Both runtimes destructure its return value positionally, so growing the
-    tuple silently breaks whichever call site was not updated — and the one
-    the server uses is only reachable with a real checkpoint, so no unit test
-    covers it. Comparing the annotated arity against every call site catches
-    that at import time instead of at model load.
-    """
-
-    def test_every_call_site_unpacks_the_full_tuple(self):
-        source = pathlib.Path(inference_runtime.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(source)
-
-        loader = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "_load_checkpoint_for_inference"
-        )
-        # -> tuple[A, B, C, D]
-        arity = len(loader.returns.slice.elts)
-
-        widths = [
-            len(node.targets[0].elts)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and isinstance(node.targets[0], ast.Tuple)
-            and "_load_checkpoint_for_inference" in ast.dump(node.value)
-        ]
-        assert widths, "no call site found; did the helper get renamed?"
-        assert widths == [arity] * len(widths)
-
-
 class TestPublicApi:
     def test_public_names_are_importable(self):
         module = importlib.import_module("irodori_tts.inference_runtime")
         missing = [name for name in PUBLIC_API_NAMES if not hasattr(module, name)]
         assert missing == []
 
-    def test_cross_module_private_names_are_importable(self):
-        module = importlib.import_module("irodori_tts.inference_runtime")
-        missing = [name for name in CROSS_MODULE_PRIVATE_NAMES if not hasattr(module, name)]
-        assert missing == []
-
     def test_public_callables_are_callable(self):
         module = importlib.import_module("irodori_tts.inference_runtime")
         not_callable = [name for name in PUBLIC_API_NAMES if not callable(getattr(module, name))]
         assert not_callable == []
+
+    def test_multi_adapter_hooks_are_present(self):
+        from irodori_tts.inference_runtime import InferenceRuntime
+
+        for name in ("from_base_with_adapters", "set_active_adapter", "resident_adapters"):
+            assert hasattr(InferenceRuntime, name), name

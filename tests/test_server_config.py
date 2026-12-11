@@ -73,23 +73,30 @@ class TestLoadConfigDefaults:
         assert cfg.speakers == []
 
     def test_base_version_resolves_to_upstream_repo(self, tmp_path: Path):
-        cfg = load_config(write_config(tmp_path / "c.yaml", {"base_version": "v4.1-small"}))
-        assert cfg.base_hf_repo == "Aratako/Irodori-TTS-v4.1-Small"
+        cfg = load_config(write_config(tmp_path / "c.yaml", {"base_version": "v5-small"}))
+        assert cfg.base_hf_repo == "Aratako/Irodori-TTS-v5-Small"
 
     def test_base_version_is_stripped(self, tmp_path: Path):
-        cfg = load_config(write_config(tmp_path / "c.yaml", {"base_version": "  v3  "}))
-        assert cfg.base_hf_repo == "Aratako/Irodori-TTS-500M-v3"
+        cfg = load_config(write_config(tmp_path / "c.yaml", {"base_version": "  v5-small  "}))
+        assert cfg.base_hf_repo == "Aratako/Irodori-TTS-v5-Small"
 
     def test_unknown_base_version_raises(self, tmp_path: Path):
         with pytest.raises(ValueError, match="Unknown base_version: 'v5'"):
             load_config(write_config(tmp_path / "c.yaml", {"base_version": "v5"}))
+
+    @pytest.mark.parametrize("version", ["v4.1-small", "v4-small", "v3", "v2", "v1"])
+    def test_pre_v5_base_version_is_rejected(self, tmp_path: Path, version: str):
+        """The v5 runtime loads v5 checkpoints only, so an older generation fails
+        at config load with a pointer to v5-small, not later inside the loader."""
+        with pytest.raises(ValueError, match=r"no longer served.*v5-small"):
+            load_config(write_config(tmp_path / "c.yaml", {"base_version": version}))
 
     def test_base_version_with_explicit_repo_raises(self, tmp_path: Path):
         with pytest.raises(ValueError, match="not both"):
             load_config(
                 write_config(
                     tmp_path / "c.yaml",
-                    {"base_version": "v3", "base_hf_repo": "someone/fork"},
+                    {"base_version": "v5-small", "base_hf_repo": "someone/fork"},
                 )
             )
 
@@ -134,8 +141,8 @@ class TestLoadConfigDefaults:
 
 class TestModelId:
     def test_derived_from_base_version(self, tmp_path: Path):
-        cfg = load_config(write_config(tmp_path / "c.yaml", {"base_version": "v4.1-small"}))
-        assert cfg.model_id == "irodori-tts-v4.1-small"
+        cfg = load_config(write_config(tmp_path / "c.yaml", {"base_version": "v5-small"}))
+        assert cfg.model_id == "irodori-tts-v5-small"
 
     def test_derived_from_an_explicit_repo(self, tmp_path: Path):
         cfg = load_config(write_config(tmp_path / "c.yaml", {"base_hf_repo": "Someone/My-Fork"}))
@@ -143,7 +150,7 @@ class TestModelId:
 
     def test_explicit_model_id_wins(self, tmp_path: Path):
         cfg = load_config(
-            write_config(tmp_path / "c.yaml", {"base_version": "v3", "model_id": "custom"})
+            write_config(tmp_path / "c.yaml", {"base_version": "v5-small", "model_id": "custom"})
         )
         assert cfg.model_id == "custom"
 

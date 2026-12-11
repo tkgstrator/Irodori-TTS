@@ -42,8 +42,6 @@ class RuntimeRegistry:
             codec_precision=self.cfg.codec_precision,
             codec_deterministic_encode=self.cfg.codec_deterministic_encode,
             codec_deterministic_decode=self.cfg.codec_deterministic_decode,
-            compile_model=False,
-            compile_dynamic=False,
         )
 
     def _resolve_slots(self, total: int) -> int:

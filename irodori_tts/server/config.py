@@ -23,7 +23,13 @@ _LORA_UUID_NAMESPACE = uuid_lib.UUID("8e6d8a0e-5a52-4a1e-8c8d-4c3e2f6a1b9f")
 # Upstream base checkpoints, keyed by the generation an adapter is trained
 # against. Naming them here means a config picks a generation instead of
 # restating a repo id, a filename and a local path that all have to agree.
+DEFAULT_BASE_VERSION = "v5-small"
 _BASE_VERSIONS = {
+    "v5-small": "Aratako/Irodori-TTS-v5-Small",
+}
+# Generations the v4 codebase served. The v5 runtime loads v5 checkpoints only,
+# so naming one of these is a config error rather than a late load failure.
+_LEGACY_BASE_VERSIONS = {
     "v4.1-small": "Aratako/Irodori-TTS-v4.1-Small",
     "v4-small": "Aratako/Irodori-TTS-v4-Small",
     "v3": "Aratako/Irodori-TTS-500M-v3",
@@ -143,6 +149,12 @@ def _resolve_base_repo(raw: dict[str, Any]) -> str | None:
         raise ValueError(
             f"Set either base_version or base_hf_repo, not both (got {version!r} and {explicit!r})."
         )
+    if version in _LEGACY_BASE_VERSIONS:
+        raise ValueError(
+            f"base_version {version!r} is no longer served: this server runs the "
+            f"Irodori-TTS v5 codebase, which loads v5 checkpoints only. Use "
+            f"base_version: {DEFAULT_BASE_VERSION} with adapters trained against it."
+        )
     try:
         return _BASE_VERSIONS[version]
     except KeyError:
@@ -198,6 +210,12 @@ def load_config(path: Path) -> ServerConfig:
     )
 
 
+def checkpoint_allow_patterns(hf_filename: str) -> list[str]:
+    """Files to fetch for a base checkpoint: the weights and the ``tokenizer/``
+    directory v5 exports beside them, which the runtime prefers over a hub lookup."""
+    return [hf_filename, "tokenizer/*"]
+
+
 def _resolve_checkpoint(
     local_path: str | None,
     hf_repo: str | None,
@@ -212,12 +230,17 @@ def _resolve_checkpoint(
         raise FileNotFoundError(
             f"{label} checkpoint not found at {local_path!r} and hf_repo is not set."
         )
-    from huggingface_hub import hf_hub_download
+    from huggingface_hub import snapshot_download
 
     logger.info("Downloading %s checkpoint from HF: %s/%s", label, hf_repo, hf_filename)
-    cached = hf_hub_download(repo_id=hf_repo, filename=hf_filename)
+    snapshot = snapshot_download(
+        repo_id=hf_repo, allow_patterns=checkpoint_allow_patterns(hf_filename)
+    )
+    cached = Path(snapshot) / hf_filename
+    if not cached.is_file():
+        raise FileNotFoundError(f"{hf_repo} has no {hf_filename}")
     logger.info("%s checkpoint cached at: %s", label.capitalize(), cached)
-    return Path(cached)
+    return cached
 
 
 def resolve_base_checkpoint(cfg: ServerConfig) -> Path:

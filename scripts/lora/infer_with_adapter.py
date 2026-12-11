@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""One-shot inference with a base checkpoint + a PEFT LoRA adapter directory.
+"""One-shot inference with a base checkpoint + a LoRA adapter.
 
 Usage:
     uv run python scripts/lora/infer_with_adapter.py \
-        --base models/Irodori-TTS-500M-v2/model.safetensors \
-        --adapter outputs/ayaka_lora/checkpoint_best_val_loss_0001920_0.725963 \
-        --text "..." \
+        --base models/Irodori-TTS-v5-Small/model.safetensors \
+        --adapter models/LoRA/genshin_impact/gi_ayaka.safetensors \
+        --text "[gentle, reassuring]..." \
         --output out.wav \
-        --no-ref \
         --num-steps 40 \
         --cfg-scale-text 3.0 \
         --cfg-scale-speaker 5.0 \
@@ -37,7 +36,7 @@ def main() -> None:
     ap.add_argument(
         "--adapter",
         required=True,
-        help="PEFT adapter directory (containing adapter_model.safetensors).",
+        help="PEFT adapter directory, or a single-file .safetensors export.",
     )
     ap.add_argument("--adapter-name", default="lora")
     ap.add_argument("--text", required=True)
@@ -47,8 +46,9 @@ def main() -> None:
     ap.add_argument("--model-precision", default="bf16", choices=["fp32", "bf16"])
     ap.add_argument("--codec-precision", default="bf16", choices=["fp32", "bf16"])
     ap.add_argument("--codec-repo", default="Aratako/Semantic-DACVAE-Japanese-32dim")
-    ap.add_argument("--no-ref", action="store_true", default=True)
-    ap.add_argument("--seconds", type=float, default=10.0)
+    ap.add_argument(
+        "--seconds", type=float, default=None, help="Fixed length; default: duration predictor."
+    )
     ap.add_argument("--num-steps", type=int, default=40)
     ap.add_argument("--cfg-scale-text", type=float, default=3.0)
     ap.add_argument("--cfg-scale-speaker", type=float, default=5.0)
@@ -65,9 +65,6 @@ def main() -> None:
         codec_precision=str(args.codec_precision),
         codec_deterministic_encode=True,
         codec_deterministic_decode=True,
-        enable_watermark=False,
-        compile_model=False,
-        compile_dynamic=False,
     )
 
     runtime = InferenceRuntime.from_base_with_adapters(
@@ -78,12 +75,13 @@ def main() -> None:
 
     req = SamplingRequest(
         text=str(args.text),
-        no_ref=bool(args.no_ref),
+        # Keep the adapter from_base_with_adapters activated; a request naming
+        # no adapter would otherwise run the base model.
+        keep_adapter=True,
         num_candidates=1,
-        seconds=float(args.seconds),
+        seconds=None if args.seconds is None else float(args.seconds),
         num_steps=int(args.num_steps),
         cfg_scale_text=float(args.cfg_scale_text),
-        cfg_scale_caption=float(args.cfg_scale_text),
         cfg_scale_speaker=float(args.cfg_scale_speaker),
         cfg_guidance_mode=str(args.cfg_guidance_mode),
         seed=int(args.seed),
