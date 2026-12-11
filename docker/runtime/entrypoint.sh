@@ -41,10 +41,13 @@ download_if_missing() {
     log "${label}: found locally at ${local_path}"
     return
   fi
-  log "${label}: downloading from ${hf_repo}/${hf_filename}"
+  log "${label}: downloading from ${hf_repo}/${hf_filename} (with tokenizer/)"
+  # v5 checkpoints ship their tokenizer in tokenizer/ beside the weights; fetch
+  # both so the server never falls back to a hub lookup for the tokenizer.
   uv run --no-sync python -c "
-from huggingface_hub import hf_hub_download
-p = hf_hub_download(repo_id='${hf_repo}', filename='${hf_filename}')
+from huggingface_hub import snapshot_download
+from irodori_tts.server.config import checkpoint_allow_patterns
+p = snapshot_download(repo_id='${hf_repo}', allow_patterns=checkpoint_allow_patterns('${hf_filename}'))
 print(f'  cached at {p}')
 "
 }

@@ -24,13 +24,14 @@ class SpeechRequest(BaseModel):
     model: str = Field(
         ...,
         description="Model id, as listed by GET /v1/models.",
-        examples=["irodori-tts-v4.1-small"],
+        examples=["irodori-tts-v5-small"],
     )
     input: str = Field(
         ...,
         min_length=1,
         max_length=MAX_INPUT_CHARS,
-        description="Text to synthesize. Supports {shortcode} emoji annotations.",
+        description="Text to synthesize. Irodori-TTS v5 tags ([gentle, reassuring], "
+        "<soft>...</soft>) pass through; v4 {shortcode}s are rewritten as v5 tags.",
         examples=["こんにちは、今日はいい天気ですね。"],
     )
     voice: str | VoiceRef = Field(

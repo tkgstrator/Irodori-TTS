@@ -260,6 +260,11 @@ def _augment_export_metadata(metadata: dict, inputs: _ExportMetadataInputs) -> s
         payload = _read_json(checkpoint_dir / filename)
         if payload is not None:
             metadata[key] = json.dumps(payload, ensure_ascii=False)
+    if "base_init" not in metadata:
+        # The v5 trainer records the base of a LoRA run here instead of base_init.json.
+        lora_metadata = _read_json(checkpoint_dir / "irodori_lora_metadata.json") or {}
+        if lora_metadata.get("base_init") is not None:
+            metadata["base_init"] = json.dumps(lora_metadata["base_init"], ensure_ascii=False)
 
     manifest_size_path = checkpoint_dir / "manifest_size.txt"
     if manifest_size_path.is_file():
