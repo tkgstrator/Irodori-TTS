@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from irodori_tts.inference_runtime import SamplingRequest, resolve_cfg_scales
+from irodori_tts.inference_runtime import SamplingRequest
 from irodori_tts.server.audio import _apply_fade
 from irodori_tts.server.config import ServerConfig
 from irodori_tts.server.errors import ApiError
@@ -44,28 +44,16 @@ def synthesize(registry: RuntimeRegistry, cfg: ServerConfig, req: SpeechRequest)
             text = expand_shortcodes(req.input)
             params = _merge_defaults(req, spec.defaults)
 
-            cfg_text, cfg_caption, cfg_speaker, _messages = resolve_cfg_scales(
-                cfg_guidance_mode="independent",
-                cfg_scale_text=float(params["cfg_scale_text"]),
-                cfg_scale_caption=3.0,
-                cfg_scale_speaker=float(params["cfg_scale_speaker"]),
-                cfg_scale=None,
-                use_caption_condition=False,
-                use_speaker_condition=bool(runtime.model_cfg.use_speaker_condition),
-            )
-
             sampling_req = SamplingRequest(
-                # The adapter registry.acquire() just activated must survive
-                # synthesize(): without keep_adapter, _prepare_lora_for_request()
-                # disables it and every speaker comes out as the base voice.
-                keep_adapter=True,
                 text=text,
-                caption=None,
-                ref_wav=None,
-                ref_latent=None,
-                no_ref=True,
-                ref_normalize_db=-16.0,
-                ref_ensure_max=True,
+                # The adapter registry.acquire() just activated must survive
+                # synthesize(): without keep_adapter, a request naming no
+                # adapter runs the base model and every speaker comes out as
+                # the base voice.
+                keep_adapter=True,
+                # Each voice is a LoRA trained without a reference clip, so no
+                # speaker condition is sent; the runtime then turns speaker
+                # guidance off on its own.
                 num_candidates=1,
                 decode_mode="sequential",
                 seconds=params["seconds"],
@@ -73,25 +61,17 @@ def synthesize(registry: RuntimeRegistry, cfg: ServerConfig, req: SpeechRequest)
                 # of whatever scale the speaker's own defaults carry.
                 duration_scale=float(params["duration_scale"]) / float(req.speed),
                 min_seconds=float(params["min_seconds"]),
+                # v5 also caps this at the checkpoint's training clip length.
                 max_seconds=float(params["max_seconds"]),
-                max_ref_seconds=30.0,
-                max_text_len=None,
-                max_caption_len=None,
                 num_steps=int(params["num_steps"]),
-                cfg_scale_text=cfg_text,
-                cfg_scale_caption=cfg_caption,
-                cfg_scale_speaker=cfg_speaker,
                 cfg_guidance_mode="independent",
-                cfg_scale=None,
+                cfg_scale_text=float(params["cfg_scale_text"]),
+                cfg_scale_speaker=float(params["cfg_scale_speaker"]),
                 cfg_min_t=0.5,
                 cfg_max_t=1.0,
                 truncation_factor=params["truncation_factor"],
-                rescale_k=None,
-                rescale_sigma=None,
                 context_kv_cache=True,
                 speaker_kv_scale=params["speaker_kv_scale"],
-                speaker_kv_min_t=0.9 if params["speaker_kv_scale"] is not None else None,
-                speaker_kv_max_layers=None,
                 seed=params["seed"],
                 trim_tail=True,
                 tail_window_size=cfg.tail_window_size,
@@ -103,6 +83,12 @@ def synthesize(registry: RuntimeRegistry, cfg: ServerConfig, req: SpeechRequest)
                 result = runtime.synthesize(
                     sampling_req, log_fn=logger.debug if cfg.show_timings else None
                 )
+            except ValueError as e:
+                # The v5 runtime validates requests instead of truncating them:
+                # e.g. text beyond the checkpoint's token limit, or a duration
+                # bound outside what the checkpoint can generate.
+                logger.warning("synthesis rejected the request: %s", e)
+                raise ApiError(f"invalid request: {e}", param="input") from e
             except Exception as e:
                 logger.exception("synthesis failed")
                 raise ApiError(

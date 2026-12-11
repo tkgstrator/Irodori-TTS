@@ -15,10 +15,10 @@
 # second copy of both (~4.4 GB) that nothing loads. The driver still comes
 # from the host through --gpus all / the compose device reservation.
 #
-# git stays because two dependencies (dacvae, silentcipher) are git URLs that
-# uv clones at sync time; ffmpeg stays because torchcodec dlopens libav* at
-# import time, and because response_format=aac shells out to it — libsndfile
-# writes the other five formats but has never supported AAC.
+# git stays because dacvae is a git URL that uv clones at sync time; ffmpeg
+# stays because torchcodec dlopens libav* at import time, and because
+# response_format=aac shells out to it — libsndfile writes the other five
+# formats but has never supported AAC.
 #
 # Everything else is supplied by the user via bind mounts:
 #   - /app/config.yaml              (server config YAML)
