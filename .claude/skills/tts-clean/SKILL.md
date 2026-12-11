@@ -13,7 +13,7 @@ Whisper large-v3 で字起こしされた `metadata_wts.jsonl` を、Irodori-TTS
 
 1. **入力ファイル** — 対象の `metadata_wts.jsonl`（例: `data/ema/metadata_wts.jsonl`）。`file_name` + `text` の JSONL 形式であること。
 2. **データセットルート** — 出力先。通常は入力ファイルと同じディレクトリ(例: `data/ema/`)。
-3. **話者** — `data/<speaker>/config.yaml` が存在すること。新規話者なら先に作成する必要がある（`speaker.id`、`speaker.label`、および任意で `cleaning.first_person` / `cleaning.addressing` / `cleaning.characters` を定義）。`cleaning:` ブロックは丸ごと省略可能で、1 演者に複数キャラが混ざるデータでは省略が正しい。スキーマの詳細は `docs/TRAINING.md` の `config.yaml` 節を参照。
+3. **話者** — `data/<speaker>/config.yaml` が存在すること。新規話者なら先に作成する必要がある（`speaker.id`、`speaker.label`、および任意で `cleaning.first_person` / `cleaning.addressing` / `cleaning.characters` を定義）。`cleaning:` ブロックは丸ごと省略可能で、1 演者に複数キャラが混ざるデータでは省略が正しい。スキーマの詳細は `docs/LORA_TRAINING.md` の `config.yaml` 節を参照。
 4. **ヒューリスティックパラメータ**（デフォルト提示 → 変更の有無を確認）:
    - `--min-chars 3`
    - `--rep-threshold 0.5`

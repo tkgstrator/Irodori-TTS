@@ -54,7 +54,6 @@ def main() -> None:
         result = runtime.synthesize(
             SamplingRequest(
                 text=text,
-                no_ref=True,
                 num_candidates=1,
                 decode_mode="sequential",
                 num_steps=40,

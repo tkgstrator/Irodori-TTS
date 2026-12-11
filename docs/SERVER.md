@@ -18,9 +18,10 @@ API は OpenAI の音声合成エンドポイントに合わせてあります�
 ## 2. `configs/runtime.yaml`
 
 ```yaml
-base_checkpoint: models/Irodori-TTS-v4.1-Small/model.safetensors
-base_hf_repo: Aratako/Irodori-TTS-v4.1-Small
-base_hf_filename: model.safetensors
+# v5 Small のみ。v4.1-small 以前を指定すると起動時にエラーになる。
+base_version: v5-small
+# tokenizer/ を model.safetensors と同じディレクトリに置く（HF repo と同じ配置）。
+base_checkpoint: models/Irodori-TTS-v5-Small/model.safetensors
 
 model_device: cuda
 codec_device: cuda
@@ -31,7 +32,8 @@ codec_deterministic_encode: true
 codec_deterministic_decode: true
 
 # GET /v1/models が名乗る ID。省略すると base_version から作られる。
-# model_id: irodori-tts-v4.1-small
+# Campo / Connect は `irodori-tts` を送るので、それらに配信するならこう指定する。
+# model_id: irodori-tts
 
 tail_window_size: 20
 tail_std_threshold: 0.05
@@ -46,13 +48,14 @@ lora_dir: models/LoRA
 | フィールド                   | 説明 |
 |------------------------------|------|
 | `base_checkpoint`            | ベースモデルのローカルパス。見つからなければ `base_hf_repo` から pull |
-| `base_hf_repo` / `base_hf_filename` | HF fallback 用 |
+| `base_version`               | 配信する世代。現在は `v5-small`（`Aratako/Irodori-TTS-v5-Small`）のみ。`base_hf_repo` と同時指定は不可 |
+| `base_hf_repo` / `base_hf_filename` | HF fallback 用。weights と一緒に `tokenizer/` も取得する |
 | `model_device` / `codec_device` | `cuda` / `cpu` / `cuda:0` など |
 | `model_precision`            | `bf16` / `fp32` |
 | `codec_precision`            | DACVAE codec の精度。通常 `fp32` |
 | `codec_repo`                 | DACVAE codec の HF repo |
 | `codec_deterministic_encode/decode` | 決定論モード（同じ入力 → 同じ出力） |
-| `model_id`                   | `GET /v1/models` が返す ID で、`POST /v1/audio/speech` の `model` に一致が要る。省略時は `base_version` から `irodori-tts-v4.1-small` のように作られる |
+| `model_id`                   | `GET /v1/models` が返す ID で、`POST /v1/audio/speech` の `model` に一致が要る。省略時は `base_version` から `irodori-tts-v5-small` のように作られる |
 | `tail_window_size`           | 末尾トリミングのウィンドウサイズ（デフォルト `20`） |
 | `tail_std_threshold`         | 末尾トリミングの標準偏差閾値（デフォルト `0.05`） |
 | `tail_mean_threshold`        | 末尾トリミングの平均値閾値（デフォルト `0.1`） |
@@ -159,7 +162,7 @@ OpenAI の音声合成 API に合わせてあります。差分は次の三つ�
 | フィールド          | 必須 | 説明 |
 |---------------------|------|------|
 | `model`             | ◯    | `GET /v1/models` が返す ID。違う値なら 404 |
-| `input`             | ◯    | 合成するテキスト。4096 文字まで。`{whisper}` などのショートコードは絵文字に展開される |
+| `input`             | ◯    | 合成するテキスト。4096 文字まで。v5 のタグ（`[gentle, reassuring]`、`[soft inhalation]`、`<soft>…</soft>` など、[docs/tag_examples.md](tag_examples.md)）はそのまま渡る。v4 の `{chuckle}` などのショートコードは対応する v5 タグ（`[chuckle]`）に書き換えられ、対応が無いもの（`{echo}` / `{lick}` / `{phone}`）は取り除かれる。v5 は長すぎる入力を切り詰めず、チェックポイントのトークン上限を超えると 400 になる |
 | `voice`             | ◯    | 話者 UUID。`{"id": "..."}` の形でも受ける |
 | `response_format`   |      | `mp3`（既定）/ `opus` / `aac` / `flac` / `wav` / `pcm` |
 | `speed`             |      | 0.25 から 4.0、既定 1.0。予測された長さを割る形で効く |
@@ -176,7 +179,7 @@ OpenAI の音声合成 API に合わせてあります。差分は次の三つ�
 | `speaker_kv_scale` | 1 より大きくすると話者性が強まる |
 | `truncation_factor` | ノイズの切り詰め。0.8 など |
 | `seconds` | 長さを秒で固定し、長さ予測を上書きする |
-| `min_seconds` / `max_seconds` | 長さ予測の下限と上限。既定 0.5 と 30.0 |
+| `min_seconds` / `max_seconds` | 長さ予測の下限と上限。既定 0.5 と 30.0。上限はチェックポイントの学習クリップ長でさらに頭打ちになる |
 
 値の決まり方は「ハードコードの既定値、LoRA の `defaults`、リクエスト」の順で後が勝ちます。`num_steps` / `cfg_scale_*` / `speaker_kv_scale` / `truncation_factor` に 0 以下を渡した場合は指定が無かったものとして扱われ、`defaults` の値に戻ります。`speed` だけは上書きではなく、決まった `duration_scale` を割ります。
 
@@ -194,7 +197,7 @@ OpenAI の音声合成 API に合わせてあります。差分は次の三つ�
 curl -s http://localhost:8765/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{
-        "model": "irodori-tts-v4.1-small",
+        "model": "irodori-tts-v5-small",
         "input": "こんにちは、今日はいい天気ですね。",
         "voice": "7c9e6a55-5b6a-4a4d-9c49-1d5a3b2f6cbb",
         "response_format": "wav",
@@ -222,7 +225,7 @@ data: {"type": "speech.audio.done", "usage": {"input_tokens": 14, "output_tokens
 読み込んでいるモデル 1 つを返します。
 
 ```json
-{"object": "list", "data": [{"id": "irodori-tts-v4.1-small", "object": "model", "created": 1757000000, "owned_by": "irodori-tts"}]}
+{"object": "list", "data": [{"id": "irodori-tts-v5-small", "object": "model", "created": 1757000000, "owned_by": "irodori-tts"}]}
 ```
 
 ### `GET /v1/audio/voices`
@@ -250,7 +253,7 @@ data: {"type": "speech.audio.done", "usage": {"input_tokens": 14, "output_tokens
 OpenAI の仕様外です。コンテナの healthcheck が叩きます。
 
 ```json
-{"status": "ok", "model": "irodori-tts-v4.1-small", "voices": 3}
+{"status": "ok", "model": "irodori-tts-v5-small", "voices": 3}
 ```
 
 ### エラー
@@ -276,7 +279,7 @@ from openai import OpenAI
 client = OpenAI(base_url="http://localhost:8765/v1", api_key="not-checked")
 
 response = client.audio.speech.create(
-    model="irodori-tts-v4.1-small",
+    model="irodori-tts-v5-small",
     voice="7c9e6a55-5b6a-4a4d-9c49-1d5a3b2f6cbb",
     input="こんにちは、今日はいい天気ですね。",
     response_format="wav",
@@ -287,7 +290,7 @@ response.write_to_file("out.wav")
 
 ## 7. 新しい話者の追加フロー
 
-1. LoRA を学習して `outputs/<speaker>_lora/checkpoint_best_val_loss_*` を得る（`docs/TRAINING.md` 参照）。
+1. LoRA を学習して `outputs/<speaker>_lora/checkpoint_best_val_loss_*` を得る（`docs/LORA_TRAINING.md` 参照）。
 2. `samples/` の per-step wav を聴いて採用する checkpoint を決める。
 3. `scripts/lora/export_lora_to_safetensors.py` で `.safetensors` にエクスポートし、`speaker.label` 由来の `name` と `--defaults` を埋め込む。
 4. `.safetensors` を `models/LoRA/` に置く。

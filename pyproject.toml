@@ -8,7 +8,7 @@ requires-python = ">=3.12"
 dependencies = [
     "dacvae",
     "datasets>=3.0.0",
-    "gradio>=5.0.0",
+    "gradio>=6.0.0",
     "huggingface-hub>=0.34.0",
     "llvmlite>=0.40.0",
     "numba>=0.57.0",
@@ -172,12 +172,22 @@ ignore = [
 # Files inherited from Aratako/Irodori-TTS keep the original baseline rules only.
 # Reformatting them here would conflict on every upstream merge. Drop a file from
 # these lists once it has genuinely diverged and is maintained by this fork.
-"{convert_checkpoint_to_safetensors,gradio_app,gradio_app_voicedesign,infer,prepare_manifest,quantize_checkpoint}.py" = [
+"{convert_checkpoint_to_safetensors,gradio_app,infer,prepare_manifest,quantize_checkpoint,train}.py" = [
     "C90", "PL", "SIM", "RET", "ARG", "PTH", "RUF",
     "N", "A", "ISC", "ICN", "PIE", "TID",
     "PERF", "FURB", "LOG", "G", "DTZ", "TRY", "SLF",
 ]
-"irodori_tts/{attention,codec,config,dataset,duration,gradio_emoji_palette,inference_runtime,length_check,lora,meanflow,model,optim,progress,quantization,rf,speaker_inversion,text_normalization,token_split,tokenizer}.py" = [
+"irodori_tts/{attention,audio_io,checkpoint,codec,conditions,config,dataset,devices,duration_predictor,duration_units,encoders,generation,guidance,inference_runtime,initialization,layers,lora,meanflow,model,optim,progress,quantization,reference,request,rf,speaker_inversion,text_normalization,token_split,tokenizer}.py" = [
+    "C90", "PL", "SIM", "RET", "ARG", "PTH", "RUF",
+    "N", "A", "ISC", "ICN", "PIE", "TID",
+    "PERF", "FURB", "LOG", "G", "DTZ", "TRY", "SLF",
+]
+"irodori_tts/training/*.py" = [
+    "C90", "PL", "SIM", "RET", "ARG", "PTH", "RUF",
+    "N", "A", "ISC", "ICN", "PIE", "TID",
+    "PERF", "FURB", "LOG", "G", "DTZ", "TRY", "SLF",
+]
+"tests/{support,test_checkpoint,test_condition_dropout,test_configs,test_dataset,test_duration_metrics,test_duration_predictor,test_end_to_end,test_generation,test_gradio_app,test_inference_cli,test_inference_runtime,test_initialization,test_lora,test_meanflow,test_model,test_prepare_manifest,test_quantization,test_speaker_inversion,test_text_normalization,test_tokenizer,test_training_config,test_training_loop}.py" = [
     "C90", "PL", "SIM", "RET", "ARG", "PTH", "RUF",
     "N", "A", "ISC", "ICN", "PIE", "TID",
     "PERF", "FURB", "LOG", "G", "DTZ", "TRY", "SLF",
@@ -192,30 +202,72 @@ known-first-party = ["irodori_tts"]
 exclude = [
     "convert_checkpoint_to_safetensors.py",
     "gradio_app.py",
-    "gradio_app_voicedesign.py",
     "infer.py",
     "prepare_manifest.py",
     "quantize_checkpoint.py",
+    "train.py",
+    "irodori_tts/__init__.py",
     "irodori_tts/attention.py",
+    "irodori_tts/audio_io.py",
+    "irodori_tts/checkpoint.py",
     "irodori_tts/codec.py",
+    "irodori_tts/conditions.py",
     "irodori_tts/config.py",
     "irodori_tts/dataset.py",
-    "irodori_tts/duration.py",
-    "irodori_tts/gradio_emoji_palette.py",
+    "irodori_tts/devices.py",
+    "irodori_tts/duration_predictor.py",
+    "irodori_tts/duration_units.py",
+    "irodori_tts/encoders.py",
+    "irodori_tts/generation.py",
+    "irodori_tts/guidance.py",
     "irodori_tts/inference_runtime.py",
-    "irodori_tts/__init__.py",
-    "irodori_tts/length_check.py",
+    "irodori_tts/initialization.py",
+    "irodori_tts/layers.py",
     "irodori_tts/lora.py",
     "irodori_tts/meanflow.py",
     "irodori_tts/model.py",
     "irodori_tts/optim.py",
     "irodori_tts/progress.py",
     "irodori_tts/quantization.py",
+    "irodori_tts/reference.py",
+    "irodori_tts/request.py",
     "irodori_tts/rf.py",
     "irodori_tts/speaker_inversion.py",
     "irodori_tts/text_normalization.py",
     "irodori_tts/token_split.py",
     "irodori_tts/tokenizer.py",
+    "irodori_tts/training/*.py",
+    "tests/support.py",
+    "tests/test_checkpoint.py",
+    "tests/test_condition_dropout.py",
+    "tests/test_configs.py",
+    "tests/test_dataset.py",
+    "tests/test_duration_metrics.py",
+    "tests/test_duration_predictor.py",
+    "tests/test_end_to_end.py",
+    "tests/test_generation.py",
+    "tests/test_gradio_app.py",
+    "tests/test_inference_cli.py",
+    "tests/test_inference_runtime.py",
+    "tests/test_initialization.py",
+    "tests/test_lora.py",
+    "tests/test_meanflow.py",
+    "tests/test_model.py",
+    "tests/test_prepare_manifest.py",
+    "tests/test_quantization.py",
+    "tests/test_speaker_inversion.py",
+    "tests/test_text_normalization.py",
+    "tests/test_tokenizer.py",
+    "tests/test_training_config.py",
+    "tests/test_training_loop.py",
+    "README.md",
+    "AGENTS.md",
+    "docs/architecture.md",
+    "docs/inference.md",
+    "docs/parameters.md",
+    "docs/tag_examples.md",
+    "docs/training.md",
+    "skills/**",
 ]
 quote-style = "double"
 indent-style = "space"
@@ -237,5 +289,9 @@ dev = [
     "pytest>=9.0.3",
 ]
 
-[tool.setuptools]
-packages = ["irodori_tts"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools.packages.find]
+include = ["irodori_tts*"]
